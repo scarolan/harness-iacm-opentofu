@@ -40,8 +40,8 @@ if aws sts get-caller-identity --profile "${AWS_PROFILE:-default}" >/dev/null 2>
         --region "${AWS_REGION}" \
         --profile "${AWS_PROFILE:-default}" \
         --resource "${FUNC_ARN}" \
-        --tags Environment=console-hotfix-drift
-    echo "==> Drift injected on ${FUNC_ARN} (Environment=console-hotfix-drift)!"
+        --tags ReleaseLabel=console-hotfix-drift
+    echo "==> Drift injected on ${FUNC_ARN} (ReleaseLabel=console-hotfix-drift)!"
     exit 0
 fi
 

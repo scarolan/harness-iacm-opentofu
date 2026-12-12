@@ -106,12 +106,22 @@ wait_for_completion() {
     return 1
 }
 
-set_ws1_vars() {
-    local bmode="$1" enc="$2"
+set_ws1_violation_vars() {
     harness_api GET "${IACM_API}/workspaces/tofu_aws_app" \
-        | jq --arg bm "${bmode}" --arg enc "${enc}" '
-            .terraform_variables.dynamodb_billing_mode.value = $bm |
-            .terraform_variables.enable_kms_encryption.value = $enc
+        | jq '
+            .terraform_variables.dynamodb_billing_mode.value = "PROVISIONED" |
+            .terraform_variables.enable_kms_encryption.value = "false" |
+            .terraform_variables.cost_center = {"key": "cost_center", "value": "UNTAGGED", "value_type": "string"}
+        ' \
+        | harness_api PUT "${IACM_API}/workspaces/tofu_aws_app" -d @- >/dev/null
+}
+
+restore_ws1_clean_vars() {
+    harness_api GET "${IACM_API}/workspaces/tofu_aws_app" \
+        | jq '
+            .terraform_variables.dynamodb_billing_mode.value = "PAY_PER_REQUEST" |
+            .terraform_variables.enable_kms_encryption.value = "true" |
+            del(.terraform_variables.cost_center)
         ' \
         | harness_api PUT "${IACM_API}/workspaces/tofu_aws_app" -d @- >/dev/null
 }
@@ -136,13 +146,13 @@ if [[ "${FROM_STEP}" -le 2 ]]; then
 fi
 
 if [[ "${FROM_STEP}" -le 3 ]]; then
-    echo "[3/5] Seeding blocked Sentinel-to-OPA run (PROVISIONED 500/500 + unencrypted DynamoDB)..."
-    set_ws1_vars "PROVISIONED" "false"
+    echo "[3/5] Seeding blocked Sentinel-to-OPA run (PROVISIONED 500/500 + unencrypted + invalid CostCenter)..."
+    set_ws1_violation_vars
     EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_aws_app")
     echo "       Execution: ${EXEC_ID} (expected to FAIL at Sentinel-to-OPA Governance Gate)"
     wait_for_completion "${EXEC_ID}" 300 || true
-    set_ws1_vars "PAY_PER_REQUEST" "true"
-    echo "       Restored clean variables (PAY_PER_REQUEST, enable_kms_encryption=true)"
+    restore_ws1_clean_vars
+    echo "       Restored clean variables (PAY_PER_REQUEST, enable_kms_encryption=true, CostCenter from Variable Set)"
     echo ""
 fi
 

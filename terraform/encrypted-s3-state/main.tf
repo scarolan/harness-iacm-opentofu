@@ -60,6 +60,10 @@ resource "aws_iam_role" "dispatcher" {
       }
     ]
   })
+
+  tags = {
+    Name = "${var.name_prefix}-${var.environment}-dispatcher-role"
+  }
 }
 
 resource "aws_iam_role_policy_attachment" "dispatcher_logs" {

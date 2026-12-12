@@ -109,7 +109,7 @@ Show `policies/sentinel-originals/require-kms-encryption.sentinel` next to `poli
 
 ### 2. The Blocked Execution + Infracost
 Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provision` run:
-- Show the **Plan** step succeeded and **Infracost** flagged switching DynamoDB from `PAY_PER_REQUEST` (`$0/mo`) to `PROVISIONED` 500 RCU / 500 WCU (**`+$335/mo`**).
+- Show the **Plan** step succeeded and **Infracost** flagged switching DynamoDB from `PAY_PER_REQUEST` (`$1/mo` stack total) to `PROVISIONED` 500 RCU / 500 WCU (**`+$306/mo (+30,587%)`**).
 - Click the failed **`Sentinel-to-OPA Governance Gate`** step and read the deny messages:
   - `⛔ BLOCKED [Cost & Sizing]: DynamoDB table aws_dynamodb_table.events uses 'PROVISIONED' billing mode (500 RCU / 500 WCU). Non-prod tables must use 'PAY_PER_REQUEST'.`
   - `⛔ BLOCKED [Encryption]: DynamoDB table aws_dynamodb_table.events must enable customer-managed KMS server_side_encryption.`
@@ -118,7 +118,7 @@ Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provi
 ### 3. Approval Audit Trail & Out-of-Band Drift
 - Click a **Succeeded** `tofu_provision` run → show the **Approval** stage (`who approved`, `when`, `plan summary`, `KMS verified`).
 - Return to **`tofu_aws_app`** → click the **Drifted** indicator:
-  > *"Someone changed the `Environment` tag on the ingestor Lambda to `console-hotfix-drift` in AWS. Harness's drift detection caught it and displays a field-by-field expected-vs-actual diff."*
+  > *"Someone changed the `ReleaseLabel` tag on our serverless resources to `console-hotfix-drift` in AWS. Harness's drift detection caught it and displays a field-by-field expected-vs-actual diff."*
 
 ---
 

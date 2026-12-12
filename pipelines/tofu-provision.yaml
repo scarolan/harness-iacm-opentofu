@@ -86,8 +86,8 @@ __RUN_IMAGE_SPEC__
                                       "encrypted": after.get("encrypted"),
                                       "kms_key_id": after.get("kms_key_id"),
                                       "server_side_encryption": after.get("server_side_encryption"),
-                                      "tags": after.get("tags"),
-                                      "tags_all": after.get("tags_all"),
+                                      "tags": after.get("tags") or {},
+                                      "tags_all": after.get("tags_all") or {},
                                   },
                               },
                           })
@@ -183,5 +183,21 @@ __RUNTIME_SPEC__
                   name: Apply
                   identifier: apply
                   timeout: 10m
+                  spec:
+                    command: apply
+              # Refresh state once after create so S3 encryption/versioning and IAM policy
+              # attachment sub-resources are recorded cleanly before the first drift scan.
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Plan Refreshed State
+                  identifier: plan_refreshed_state
+                  timeout: 5m
+                  spec:
+                    command: plan
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Save Refreshed State
+                  identifier: save_refreshed_state
+                  timeout: 5m
                   spec:
                     command: apply

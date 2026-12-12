@@ -68,8 +68,8 @@ __RUN_IMAGE_SPEC__
                                       "encrypted": after.get("encrypted"),
                                       "kms_key_id": after.get("kms_key_id"),
                                       "server_side_encryption": after.get("server_side_encryption"),
-                                      "tags": after.get("tags"),
-                                      "tags_all": after.get("tags_all"),
+                                      "tags": after.get("tags") or {},
+                                      "tags_all": after.get("tags_all") or {},
                                   },
                               },
                           })

@@ -83,24 +83,27 @@ harness_api() {
 
 upsert_secret_text() {
     local id="$1" name="$2" sm="$3" val_type="$4" val="$5"
-    local payload
-    payload=$(jq -n --arg id "$id" --arg name "$name" --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
-        --arg sm "$sm" --arg vt "$val_type" --arg v "$val" '{
-            secret: {
-                type: "SecretText",
-                name: $name,
-                identifier: $id,
-                orgIdentifier: $org,
-                projectIdentifier: $proj,
-                spec: {
-                    secretManagerIdentifier: $sm,
-                    valueType: $vt,
-                    value: $v
+    local build_payload
+    build_payload() {
+        jq -n --arg id "$id" --arg nm "$1" --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
+            --arg sm "$sm" --arg vt "$val_type" --arg v "$val" '{
+                secret: {
+                    type: "SecretText",
+                    name: $nm,
+                    identifier: $id,
+                    orgIdentifier: $org,
+                    projectIdentifier: $proj,
+                    spec: {
+                        secretManagerIdentifier: $sm,
+                        valueType: $vt,
+                        value: $v
+                    }
                 }
-            }
-        }')
-    harness_api POST "${BASE_URL}/ng/api/v2/secrets?${NG_SCOPE}" -d "${payload}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/ng/api/v2/secrets/${id}?${NG_SCOPE}" -d "${payload}" >/dev/null
+            }'
+    }
+    harness_api POST "${BASE_URL}/ng/api/v2/secrets?${NG_SCOPE}" -d "$(build_payload "${name}")" >/dev/null 2>&1 \
+        || harness_api PUT "${BASE_URL}/ng/api/v2/secrets/${id}?${NG_SCOPE}" -d "$(build_payload "${name}")" >/dev/null 2>&1 \
+        || harness_api POST "${BASE_URL}/ng/api/v2/secrets?${NG_SCOPE}" -d "$(build_payload "${name}_$(date +%s)")" >/dev/null
     echo "       secret ${id} -> ${sm} (${val_type})"
 }
 
