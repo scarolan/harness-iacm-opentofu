@@ -26,6 +26,9 @@ PROJECT_ID="${PROJECT_ID:-iacm_opentofu}"
 PROJECT_NAME="${PROJECT_NAME:-IaCM OpenTofu Demo}"
 GIT_SOURCE="${GIT_SOURCE:-github}"
 GITHUB_REPO_URL="${GITHUB_REPO_URL:-https://github.com/scarolan/harness-iacm-opentofu}"
+GIT_CONNECTOR="${GIT_CONNECTOR:-org.github}"
+GITHUB_USERNAME="${GITHUB_USERNAME:-git}"
+GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 HARNESS_CODE_CONNECTOR="${HARNESS_CODE_CONNECTOR:-org.harness_code}"
 AWS_CONNECTOR="${AWS_CONNECTOR:-aws_oidc_connector}"
 AWS_ROLE_ARN="${AWS_ROLE_ARN:-}"
@@ -190,28 +193,36 @@ if [[ "${GIT_SOURCE}" == "harness_code" ]]; then
     WS_REPO="${ORG_ID}/${PROJECT_ID}/harness_iacm_opentofu"
     echo "       using Harness Code repo ${WS_REPO} (${WS_GIT_CONNECTOR})"
 else
-    WS_GIT_CONNECTOR="github_opentofu_repo"
     WS_REPO="${GITHUB_REPO_URL#https://github.com/}"
     WS_REPO="${WS_REPO%.git}"
-    GH_CONN_JSON=$(jq -n --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" --arg url "${GITHUB_REPO_URL}" '{
-        connector: {
-            name: "GitHub-OpenTofu-Demo-Repo",
-            identifier: "github_opentofu_repo",
-            orgIdentifier: $org,
-            projectIdentifier: $proj,
-            type: "Github",
-            spec: {
-                url: $url,
-                type: "Repo",
-                authentication: {type: "Http", spec: {type: "Anonymous", spec: {}}},
-                executeOnDelegate: false,
-                ignoreTestConnection: true
+    if [[ -n "${GITHUB_TOKEN}" && "${GIT_CONNECTOR}" != org.* && "${GIT_CONNECTOR}" != account.* ]]; then
+        WS_GIT_CONNECTOR="${GIT_CONNECTOR}"
+        upsert_secret_text "github_pat_token" "github_pat_token" "harnessSecretManager" "Inline" "${GITHUB_TOKEN}"
+        GH_CONN_JSON=$(jq -n --arg id "${WS_GIT_CONNECTOR}" --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
+            --arg url "${GITHUB_REPO_URL}" --arg user "${GITHUB_USERNAME}" '{
+            connector: {
+                name: "GitHub-OpenTofu-Demo-Repo",
+                identifier: $id,
+                orgIdentifier: $org,
+                projectIdentifier: $proj,
+                type: "Github",
+                spec: {
+                    url: $url,
+                    type: "Repo",
+                    authentication: {type: "Http", spec: {type: "UsernameToken", spec: {username: $user, tokenRef: "github_pat_token"}}},
+                    apiAccess: {type: "Token", spec: {tokenRef: "github_pat_token"}},
+                    executeOnDelegate: false,
+                    ignoreTestConnection: false
+                }
             }
-        }
-    }')
-    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${GH_CONN_JSON}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${GH_CONN_JSON}" >/dev/null
-    echo "       configured GitHub connector github_opentofu_repo (${WS_REPO})"
+        }')
+        harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${GH_CONN_JSON}" >/dev/null 2>&1 \
+            || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${GH_CONN_JSON}" >/dev/null
+        echo "       configured project GitHub connector ${WS_GIT_CONNECTOR} (${WS_REPO})"
+    else
+        WS_GIT_CONNECTOR="${GIT_CONNECTOR}"
+        echo "       using GitHub connector ${WS_GIT_CONNECTOR} (repo: ${WS_REPO})"
+    fi
 fi
 
 if [[ "${CREATE_AWS_CONNECTOR}" == "true" && -n "${AWS_ROLE_ARN}" && "${AWS_CONNECTOR}" != org.* && "${AWS_CONNECTOR}" != account.* ]]; then
@@ -420,7 +431,7 @@ do
     P_BODY=$(jq -n --arg id "${pid}" --arg name "${pname}" --rawfile rego "${REPO_ROOT}/policies/${pfile}" \
         '{identifier: $id, name: $name, rego: $rego}')
     harness_api POST "${BASE_URL}/pm/api/v1/policies?${NG_SCOPE}" -d "${P_BODY}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/pm/api/v1/policies/${pid}?${NG_SCOPE}" -d "$(jq -n --arg name "${pname}" --rawfile rego "${REPO_ROOT}/policies/${pfile}" '{name: $name, rego: $rego}')" >/dev/null
+        || harness_api PATCH "${BASE_URL}/pm/api/v1/policies/${pid}?${NG_SCOPE}" -d "$(jq -n --arg name "${pname}" --rawfile rego "${REPO_ROOT}/policies/${pfile}" '{name: $name, rego: $rego}')" >/dev/null
     echo "       policy ${pid}"
 done
 

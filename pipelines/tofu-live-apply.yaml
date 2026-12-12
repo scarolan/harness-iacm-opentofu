@@ -1,5 +1,5 @@
 pipeline:
-  name: OpenTofu - Fast Change (Dev Auto-Apply)
+  name: OpenTofu - Fast Change - Dev Auto-Apply
   identifier: tofu_live_apply
   projectIdentifier: __PROJECT_ID__
   orgIdentifier: __ORG_ID__

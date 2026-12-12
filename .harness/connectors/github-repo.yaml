@@ -1,6 +1,6 @@
-# Reference GitHub Connector YAML (for workspaces cloning directly from GitHub.com)
+# Reference GitHub Connector YAML (Harness IaCM requires UsernameToken authentication on GitHub connectors)
 connector:
-  name: GitHub OpenTofu Repo
+  name: GitHub-OpenTofu-Repo
   identifier: github_opentofu_repo
   orgIdentifier: __ORG_ID__
   projectIdentifier: __PROJECT_ID__
@@ -8,10 +8,15 @@ connector:
   spec:
     url: https://github.com/scarolan/harness-iacm-opentofu
     type: Repo
-    validationRepo: ""
     authentication:
       type: Http
       spec:
-        type: Anonymous
-        spec: {}
+        type: UsernameToken
+        spec:
+          username: __GITHUB_USERNAME__
+          tokenRef: github_pat_token
+    apiAccess:
+      type: Token
+      spec:
+        tokenRef: github_pat_token
     executeOnDelegate: false

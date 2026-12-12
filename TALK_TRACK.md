@@ -124,7 +124,7 @@ Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provi
 
 ## Act 4: Live 30-Second Serverless OpenTofu Run & CD Handoff (3 Min)
 
-1. In **`tofu_aws_app` → Connectors & Variables**, update `release_label` from `2026.12.1` to `2026.12.2` and run **`OpenTofu - Fast Change (Dev Auto-Apply)`** (`tofu_live_apply`).
+1. In **`tofu_aws_app` → Connectors & Variables**, update `release_label` from `2026.12.1` to `2026.12.2` and run **`OpenTofu - Fast Change - Dev Auto-Apply`** (`tofu_live_apply`).
 2. Because the stack is 100% serverless (Lambda + DynamoDB + S3 + KMS), watch `Init` → `Plan` (resolving Private Vault + AWS Secrets Manager secrets) → `Sentinel-to-OPA Governance Gate` → `Apply` complete in **~30–45 seconds**!
 3. Point to the workspace outputs (`ingestor_lambda_arn` / `lambda_function_arn`):
    > *"Because IaCM runs inside native Harness Pipelines, Stage 1 can run OpenTofu to provision or update your AWS Lambda / Batch infrastructure and pass the function ARN directly into Stage 2's application deployment—retiring brittle cross-tool webhook scripts."*
