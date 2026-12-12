@@ -12,11 +12,7 @@ pipeline:
         identifier: governed_auto_apply
         type: IACM
         spec:
-          infrastructure:
-            type: KubernetesDirect
-            spec:
-              connectorRef: __K8S_CONNECTOR__
-              namespace: __K8S_NAMESPACE__
+__RUNTIME_SPEC__
           workspace: <+input>.default(tofu_aws_app)
           execution:
             steps:
@@ -40,13 +36,19 @@ pipeline:
                   identifier: summarize_plan
                   timeout: 1m
                   spec:
-                    connectorRef: __DOCKER_CONNECTOR__
-                    image: python:3.11-slim
+__RUN_IMAGE_SPEC__
                     shell: Sh
                     command: |
-                      python3 - <<'PY' > /tmp/summary.env
-                      import json, shlex
-                      with open("/harness/terraform/plan.json") as f:
+                      PLAN_FILE=""
+                      for candidate in /harness/terraform/plan.json /harness/plan.json plan.json; do
+                        if [ -f "$candidate" ]; then PLAN_FILE="$candidate"; break; fi
+                      done
+                      if [ -z "$PLAN_FILE" ]; then
+                        PLAN_FILE=$(find /harness -name "plan.json" 2>/dev/null | head -1)
+                      fi
+                      python3 - "$PLAN_FILE" <<'PY' > /tmp/summary.env
+                      import json, shlex, sys
+                      with open(sys.argv[1]) as f:
                           plan = json.load(f)
                       compact = []
                       for r in plan.get("resource_changes", []):

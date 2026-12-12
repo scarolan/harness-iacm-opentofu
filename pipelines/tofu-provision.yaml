@@ -12,11 +12,7 @@ pipeline:
         identifier: opentofu_plan
         type: IACM
         spec:
-          infrastructure:
-            type: KubernetesDirect
-            spec:
-              connectorRef: __K8S_CONNECTOR__
-              namespace: __K8S_NAMESPACE__
+__RUNTIME_SPEC__
           workspace: <+input>.default(tofu_aws_app)
           execution:
             steps:
@@ -40,14 +36,22 @@ pipeline:
                   identifier: summarize_plan
                   timeout: 1m
                   spec:
-                    connectorRef: __DOCKER_CONNECTOR__
-                    image: python:3.11-slim
+__RUN_IMAGE_SPEC__
                     shell: Sh
                     command: |
-                      python3 - <<'PY' > /tmp/summary.env
-                      import json, shlex
+                      PLAN_FILE=""
+                      for candidate in /harness/terraform/plan.json /harness/plan.json plan.json; do
+                        if [ -f "$candidate" ]; then PLAN_FILE="$candidate"; break; fi
+                      done
+                      if [ -z "$PLAN_FILE" ]; then
+                        PLAN_FILE=$(find /harness -name "plan.json" 2>/dev/null | head -1)
+                      fi
+                      echo "Using plan file: ${PLAN_FILE}"
 
-                      with open("/harness/terraform/plan.json") as f:
+                      python3 - "$PLAN_FILE" <<'PY' > /tmp/summary.env
+                      import json, shlex, sys
+
+                      with open(sys.argv[1]) as f:
                           plan = json.load(f)
 
                       changes = plan.get("resource_changes", [])
@@ -151,7 +155,7 @@ pipeline:
                   identifier: approve_provision
                   timeout: 1d
                   spec:
-                    approvalMessage: "🏗️ OPENTOFU SERVERLESS INFRASTRUCTURE CHANGE REQUIRES APPROVAL\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📋 Pipeline:     OpenTofu - Provision Infrastructure\n📦 Workspace:    <+pipeline.stages.opentofu_plan.spec.workspace>\n👤 Triggered by: <+pipeline.triggeredBy.email>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📊 PLAN SUMMARY\n\n   ⚡ Billing mode:   <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.billingMode>\n   🔐 KMS encryption: <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.encryptedStatus>\n   ➕ To add:         <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.adds>\n   ✏️  To change:      <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.changes>\n   🗑️  To destroy:     <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.destroys>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n✅ OpenTofu plan & Infracost estimate complete\n✅ OPA policies passed (Serverless Cost, KMS Encryption, Tags)\n🔑 Secrets resolved via Private Vault & AWS Secrets Manager\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n👉 Approve → OpenTofu applies changes to AWS\n🚫 Reject  → No changes made, pipeline stops"
+                    approvalMessage: "🏗️ OPENTOFU SERVERLESS INFRASTRUCTURE CHANGE REQUIRES APPROVAL\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📋 Pipeline:     OpenTofu - Provision Infrastructure\n📦 Workspace:    <+pipeline.stages.opentofu_plan.spec.workspace>\n👤 Triggered by: <+pipeline.triggeredBy.email>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📊 PLAN SUMMARY\n\n   ⚡ Billing mode:   <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.billingMode>\n   🔐 KMS encryption: <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.encryptedStatus>\n   ➕ To add:         <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.adds>\n   ✏️  To change:      <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.changes>\n   🗑️  To destroy:     <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.destroys>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n✅ OpenTofu plan & Infracost estimate complete\n✅ OPA policies passed (Serverless Cost, KMS Encryption, Tags)\n🔑 Secrets resolved via External Secrets Manager\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n👉 Approve → OpenTofu applies changes to AWS\n🚫 Reject  → No changes made, pipeline stops"
                     approvers:
                       userGroups:
                         - _project_all_users
@@ -163,11 +167,7 @@ pipeline:
         identifier: opentofu_apply
         type: IACM
         spec:
-          infrastructure:
-            type: KubernetesDirect
-            spec:
-              connectorRef: __K8S_CONNECTOR__
-              namespace: __K8S_NAMESPACE__
+__RUNTIME_SPEC__
           workspace: <+pipeline.stages.opentofu_plan.spec.workspace>
           execution:
             steps:

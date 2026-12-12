@@ -3,14 +3,14 @@
 # Harness project (`PROJECT_ID`, default `iacm_opentofu`):
 #   0. Creates the dedicated Harness project if it does not exist yet
 #   1. Configures Git & AWS OIDC connectors (works out of the box with public GitHub OR Harness Code)
-#   2. Deploys Private HashiCorp Vault (`ClusterIP` in k8s) + Harness Vault connector via Delegate
-#   3. Seeds AWS Secrets Manager secret + Harness AwsSecretManager OIDC connector
+#   2. Configures AWS Secrets Manager OIDC connector & seeds external secrets over OIDC
+#   3. Deploys Private HashiCorp Vault (`ClusterIP` in k8s) + Vault connector when k8s is online
 #   4. Creates shared IaCM Variable Set (`platform_shared_secrets`) wiring Vault + ASM secrets
-#   5. Creates two OpenTofu workspaces:
+#   5. Creates two serverless OpenTofu workspaces:
 #        - `tofu_aws_app` (Harness-managed AES-256 encrypted state + fast serverless AWS stack)
 #        - `tofu_encrypted_state` (BYO AWS S3 + OpenTofu client-side AWS KMS AES-GCM `encryption {}`)
 #   6. Creates Sentinel-to-OPA policies & `tofu_migration_governance` policy set
-#   7. Creates parameterized OpenTofu pipelines + workspace default bindings + drift trigger
+#   7. Creates parameterized OpenTofu pipelines (`cloud` or `k8s` runtime) + workspace defaults
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${SCRIPT_DIR}/.."
@@ -30,6 +30,7 @@ HARNESS_CODE_CONNECTOR="${HARNESS_CODE_CONNECTOR:-org.harness_code}"
 AWS_CONNECTOR="${AWS_CONNECTOR:-aws_oidc_connector}"
 AWS_ROLE_ARN="${AWS_ROLE_ARN:-}"
 CREATE_AWS_CONNECTOR="${CREATE_AWS_CONNECTOR:-true}"
+RUNTIME_MODE="${RUNTIME_MODE:-auto}"
 DELEGATE_NAME="${DELEGATE_NAME:-k8s-delegate}"
 K8S_NAMESPACE="${K8S_NAMESPACE:-harness-ci}"
 K8S_CONNECTOR="${K8S_CONNECTOR:-org.k8s_local}"
@@ -50,6 +51,21 @@ fi
 if [[ -z "${AWS_ACCOUNT_ID}" ]]; then
     echo "ERROR: Could not determine AWS_ACCOUNT_ID from AWS CLI or AWS_ROLE_ARN."
     exit 1
+fi
+
+K8S_AVAILABLE="false"
+if kubectl get ns "${K8S_NAMESPACE}" >/dev/null 2>&1; then
+    K8S_AVAILABLE="true"
+fi
+
+if [[ "${RUNTIME_MODE}" == "auto" ]]; then
+    if [[ "${K8S_AVAILABLE}" == "true" ]]; then
+        EFFECTIVE_RUNTIME="k8s"
+    else
+        EFFECTIVE_RUNTIME="cloud"
+    fi
+else
+    EFFECTIVE_RUNTIME="${RUNTIME_MODE}"
 fi
 
 harness_api() {
@@ -81,20 +97,53 @@ upsert_secret_text() {
             }
         }')
     harness_api POST "${BASE_URL}/ng/api/v2/secrets?${NG_SCOPE}" -d "${payload}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/ng/api/v2/secrets/${id}?${NG_SCOPE}" -d "${payload}" >/dev/null 2>&1 \
-        || true
-    echo "       secret ${id} (${sm})"
+        || harness_api PUT "${BASE_URL}/ng/api/v2/secrets/${id}?${NG_SCOPE}" -d "${payload}" >/dev/null
+    echo "       secret ${id} -> ${sm} (${val_type})"
 }
 
 render_template() {
-    sed \
-        -e "s|__ORG_ID__|${ORG_ID}|g" \
-        -e "s|__PROJECT_ID__|${PROJECT_ID}|g" \
-        -e "s|__K8S_CONNECTOR__|${K8S_CONNECTOR}|g" \
-        -e "s|__K8S_NAMESPACE__|${K8S_NAMESPACE}|g" \
-        -e "s|__DOCKER_CONNECTOR__|${DOCKER_CONNECTOR}|g" \
-        -e "s|__AWS_CONNECTOR__|${AWS_CONNECTOR}|g" \
-        "$1"
+    python3 - "$1" "${ORG_ID}" "${PROJECT_ID}" "${EFFECTIVE_RUNTIME}" "${K8S_CONNECTOR}" "${K8S_NAMESPACE}" "${DOCKER_CONNECTOR}" "${AWS_CONNECTOR}" <<'PY'
+import sys
+
+path, org, proj, runtime, k8s_conn, k8s_ns, docker_conn, aws_conn = sys.argv[1:]
+with open(path) as f:
+    text = f.read()
+
+if runtime == "k8s":
+    runtime_spec = (
+        "          infrastructure:\n"
+        "            type: KubernetesDirect\n"
+        "            spec:\n"
+        f"              connectorRef: {k8s_conn}\n"
+        f"              namespace: {k8s_ns}"
+    )
+    run_image_spec = (
+        f"                    connectorRef: {docker_conn}\n"
+        "                    image: python:3.11-slim"
+    )
+else:
+    runtime_spec = (
+        "          platform:\n"
+        "            os: Linux\n"
+        "            arch: Amd64\n"
+        "          runtime:\n"
+        "            type: Cloud\n"
+        "            spec: {}"
+    )
+    run_image_spec = "                    # Uses default Harness Cloud image so /harness workspace mount is preserved"
+
+text = (
+    text.replace("__ORG_ID__", org)
+        .replace("__PROJECT_ID__", proj)
+        .replace("__RUNTIME_SPEC__", runtime_spec)
+        .replace("__RUN_IMAGE_SPEC__", run_image_spec)
+        .replace("__K8S_CONNECTOR__", k8s_conn)
+        .replace("__K8S_NAMESPACE__", k8s_ns)
+        .replace("__DOCKER_CONNECTOR__", docker_conn)
+        .replace("__AWS_CONNECTOR__", aws_conn)
+)
+sys.stdout.write(text)
+PY
 }
 
 upsert_pipeline() {
@@ -109,11 +158,11 @@ upsert_pipeline() {
         -H "x-api-key: ${HARNESS_API_KEY}" \
         -H "Content-Type: application/yaml" \
         --data-binary "${rendered}" >/dev/null
-    echo "       pipeline ${id}"
+    echo "       pipeline ${id} (runtime: ${EFFECTIVE_RUNTIME})"
 }
 
 echo "==> Harness IaCM + OpenTofu Migration Demo Setup (${BASE_URL})"
-echo "    Scope: org=${ORG_ID}, dedicated_project=${PROJECT_ID}, aws_account=${AWS_ACCOUNT_ID}"
+echo "    Scope: org=${ORG_ID}, project=${PROJECT_ID}, aws_account=${AWS_ACCOUNT_ID}, runtime=${EFFECTIVE_RUNTIME}"
 echo ""
 
 # --- Step 0: Dedicated Harness Project ---
@@ -142,33 +191,33 @@ if [[ "${GIT_SOURCE}" == "harness_code" ]]; then
     echo "       using Harness Code repo ${WS_REPO} (${WS_GIT_CONNECTOR})"
 else
     WS_GIT_CONNECTOR="github_opentofu_repo"
-    WS_REPO=""
+    WS_REPO="${GITHUB_REPO_URL#https://github.com/}"
+    WS_REPO="${WS_REPO%.git}"
     GH_CONN_JSON=$(jq -n --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" --arg url "${GITHUB_REPO_URL}" '{
         connector: {
-            name: "GitHub OpenTofu Demo Repo",
+            name: "GitHub-OpenTofu-Demo-Repo",
             identifier: "github_opentofu_repo",
             orgIdentifier: $org,
             projectIdentifier: $proj,
             type: "Github",
             spec: {
                 url: $url,
-                connectionType: "Repo",
+                type: "Repo",
                 authentication: {type: "Http", spec: {type: "Anonymous", spec: {}}},
                 executeOnDelegate: false,
                 ignoreTestConnection: true
             }
         }
     }')
-    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${GH_CONN_JSON}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${GH_CONN_JSON}" >/dev/null 2>&1 \
-        || true
-    echo "       configured anonymous GitHub connector github_opentofu_repo (${GITHUB_REPO_URL})"
+    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${GH_CONN_JSON}" >/dev/null 2>&1 \
+        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${GH_CONN_JSON}" >/dev/null
+    echo "       configured GitHub connector github_opentofu_repo (${WS_REPO})"
 fi
 
 if [[ "${CREATE_AWS_CONNECTOR}" == "true" && -n "${AWS_ROLE_ARN}" && "${AWS_CONNECTOR}" != org.* && "${AWS_CONNECTOR}" != account.* ]]; then
     AWS_CONN_JSON=$(jq -n --arg id "${AWS_CONNECTOR}" --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" --arg role "${AWS_ROLE_ARN}" '{
         connector: {
-            name: "AWS OIDC Connector",
+            name: "AWS-OIDC-Connector",
             identifier: $id,
             orgIdentifier: $org,
             projectIdentifier: $proj,
@@ -177,94 +226,24 @@ if [[ "${CREATE_AWS_CONNECTOR}" == "true" && -n "${AWS_ROLE_ARN}" && "${AWS_CONN
                 credential: {type: "OidcAuthentication", spec: {iamRoleArn: $role}},
                 executeOnDelegate: false,
                 proxy: false,
-                ignoreTestConnection: true
+                ignoreTestConnection: false
             }
         }
     }')
-    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${AWS_CONN_JSON}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${AWS_CONN_JSON}" >/dev/null 2>&1 \
-        || true
+    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${AWS_CONN_JSON}" >/dev/null 2>&1 \
+        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${AWS_CONN_JSON}" >/dev/null
     echo "       configured project AWS OIDC connector ${AWS_CONNECTOR}"
 else
     echo "       using AWS connector ${AWS_CONNECTOR}"
 fi
 
-# --- Step 2: Private HashiCorp Vault (k8s ClusterIP) + Harness Vault Connector ---
-echo "[2/7] Private Vault (ClusterIP in ${K8S_NAMESPACE}) & Harness Vault connector..."
-VAULT_ROOT_TOKEN="demo-private-vault-$(printf '%s' "${HARNESS_ACCOUNT_ID}-${PROJECT_ID}" | shasum | cut -c1-12)"
-if kubectl get ns "${K8S_NAMESPACE}" >/dev/null 2>&1; then
-    kubectl -n "${K8S_NAMESPACE}" create secret generic vault-private-bootstrap \
-        --from-literal=root-token="${VAULT_ROOT_TOKEN}" \
-        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-    kubectl apply -f "${REPO_ROOT}/vault/k8s-private-vault.yaml" >/dev/null
-    echo "       waiting for vault-private pod..."
-    kubectl -n "${K8S_NAMESPACE}" rollout status deploy/vault-private --timeout=90s >/dev/null
-    kubectl -n "${K8S_NAMESPACE}" exec deploy/vault-private -- sh -c \
-        "VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN='${VAULT_ROOT_TOKEN}' vault kv put secret/platform/observability api_key='otlp-private-vault-demo-key'" >/dev/null
-    echo "       seeded secret/platform/observability inside private ClusterIP Vault"
-else
-    echo "       WARN: Kubernetes namespace '${K8S_NAMESPACE}' not reachable locally; creating Vault connector with ignoreTestConnection=true"
-fi
-
-upsert_secret_text "vault_private_root_token" "Private Vault Root Token" "harnessSecretManager" "Inline" "${VAULT_ROOT_TOKEN}"
-
-VAULT_CONN_JSON=$(jq -n --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
-    --arg url "http://vault-private.${K8S_NAMESPACE}.svc.cluster.local:8200" \
-    --arg del "${DELEGATE_NAME}" '{
-        connector: {
-            name: "Private HashiCorp Vault (k8s Internal)",
-            identifier: "vault_private_k8s",
-            description: "Internal ClusterIP Vault reached privately via Harness Delegate (never exposed to public internet)",
-            orgIdentifier: $org,
-            projectIdentifier: $proj,
-            type: "Vault",
-            spec: {
-                vaultUrl: $url,
-                authToken: "vault_private_root_token",
-                basePath: "secret",
-                accessType: "TOKEN",
-                default: false,
-                readOnly: true,
-                renewalIntervalMinutes: 60,
-                secretEngineManuallyConfigured: true,
-                secretEngineName: "secret",
-                secretEngineVersion: 2,
-                executeOnDelegate: true,
-                delegateSelectors: [$del],
-                ignoreTestConnection: true
-            }
-        }
-    }')
-harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${VAULT_CONN_JSON}" >/dev/null 2>&1 \
-    || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${VAULT_CONN_JSON}" >/dev/null 2>&1 \
-    || true
-echo "       connector vault_private_k8s configured (delegate: ${DELEGATE_NAME})"
-
-upsert_secret_text "vault_observability_key" "Observability API Key (Private Vault)" "vault_private_k8s" "Reference" "platform/observability#api_key"
-
-# --- Step 3: AWS Secrets Manager Secret + Harness AwsSecretManager Connector ---
-echo "[3/7] AWS Secrets Manager & Harness AwsSecretManager connector..."
-ASM_SECRET_NAME="iacm-demo/${NAME_PREFIX}-webhook"
-if aws sts get-caller-identity --profile "${AWS_PROFILE:-default}" >/dev/null 2>&1; then
-    aws secretsmanager create-secret \
-        --region "${AWS_REGION}" --profile "${AWS_PROFILE:-default}" \
-        --name "${ASM_SECRET_NAME}" \
-        --description "Partner webhook secret consumed by Harness IaCM OpenTofu Variable Set" \
-        --secret-string "whsec-aws-secrets-manager-${NAME_PREFIX}" >/dev/null 2>&1 \
-    || aws secretsmanager put-secret-value \
-        --region "${AWS_REGION}" --profile "${AWS_PROFILE:-default}" \
-        --secret-id "${ASM_SECRET_NAME}" \
-        --secret-string "whsec-aws-secrets-manager-${NAME_PREFIX}" >/dev/null
-    echo "       seeded AWS Secrets Manager secret ${ASM_SECRET_NAME}"
-else
-    echo "       WARN: AWS CLI not authenticated locally; skipped seeding ${ASM_SECRET_NAME} (re-run once authenticated)"
-fi
-
+# --- Step 2: AWS Secrets Manager Connector & OIDC-Backed Secret ---
+echo "[2/7] AWS Secrets Manager OIDC connector & external secrets..."
 if [[ -n "${AWS_ROLE_ARN}" ]]; then
     ASM_CONN_JSON=$(jq -n --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
         --arg region "${AWS_REGION}" --arg role "${AWS_ROLE_ARN}" '{
             connector: {
-                name: "AWS Secrets Manager (OIDC)",
+                name: "AWS-Secrets-Manager-OIDC",
                 identifier: "aws_secrets_manager",
                 description: "Passwordless OIDC connection to AWS Secrets Manager for IaCM Variable Sets",
                 orgIdentifier: $org,
@@ -278,19 +257,74 @@ if [[ -n "${AWS_ROLE_ARN}" ]]; then
                         spec: {iamRoleArn: $role}
                     },
                     executeOnDelegate: false,
-                    usePutSecret: false,
-                    ignoreTestConnection: true
+                    usePutSecret: true,
+                    ignoreTestConnection: false
                 }
             }
         }')
-    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${ASM_CONN_JSON}" >/dev/null 2>&1 \
-        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}&ignoreTestConnection=true" -d "${ASM_CONN_JSON}" >/dev/null 2>&1 \
-        || true
-    echo "       connector aws_secrets_manager configured"
-    upsert_secret_text "asm_webhook_secret" "Partner Webhook Secret (AWS Secrets Manager)" "aws_secrets_manager" "Reference" "${NAME_PREFIX}-webhook"
+    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${ASM_CONN_JSON}" >/dev/null 2>&1 \
+        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${ASM_CONN_JSON}" >/dev/null
+    echo "       connector aws_secrets_manager verified via live AWS OIDC"
+    upsert_secret_text "asm_webhook_secret" "${NAME_PREFIX}_webhook_secret" "aws_secrets_manager" "Inline" "whsec-aws-secrets-manager-${NAME_PREFIX}"
 else
-    echo "       WARN: AWS_ROLE_ARN empty; falling back to inline secret for asm_webhook_secret"
-    upsert_secret_text "asm_webhook_secret" "Partner Webhook Secret" "harnessSecretManager" "Inline" "whsec-fallback-${NAME_PREFIX}"
+    echo "       WARN: AWS_ROLE_ARN empty; falling back to built-in secret manager for asm_webhook_secret"
+    upsert_secret_text "asm_webhook_secret" "asm_webhook_secret" "harnessSecretManager" "Inline" "whsec-fallback-${NAME_PREFIX}"
+fi
+
+# --- Step 3: Private HashiCorp Vault (k8s ClusterIP via Delegate) ---
+echo "[3/7] Private HashiCorp Vault (ClusterIP in ${K8S_NAMESPACE})..."
+VAULT_ROOT_TOKEN="demo-private-vault-$(printf '%s' "${HARNESS_ACCOUNT_ID}-${PROJECT_ID}" | shasum | cut -c1-12)"
+upsert_secret_text "vault_private_root_token" "vault_private_root_token" "harnessSecretManager" "Inline" "${VAULT_ROOT_TOKEN}"
+
+if [[ "${K8S_AVAILABLE}" == "true" ]]; then
+    kubectl -n "${K8S_NAMESPACE}" create secret generic vault-private-bootstrap \
+        --from-literal=root-token="${VAULT_ROOT_TOKEN}" \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    kubectl apply -f "${REPO_ROOT}/vault/k8s-private-vault.yaml" >/dev/null
+    echo "       waiting for vault-private pod..."
+    kubectl -n "${K8S_NAMESPACE}" rollout status deploy/vault-private --timeout=90s >/dev/null
+    kubectl -n "${K8S_NAMESPACE}" exec deploy/vault-private -- sh -c \
+        "VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN='${VAULT_ROOT_TOKEN}' vault kv put secret/platform/observability api_key='otlp-private-vault-demo-key'" >/dev/null
+    echo "       seeded secret/platform/observability inside private ClusterIP Vault"
+
+    VAULT_CONN_JSON=$(jq -n --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
+        --arg url "http://vault-private.${K8S_NAMESPACE}.svc.cluster.local:8200" \
+        --arg del "${DELEGATE_NAME}" '{
+            connector: {
+                name: "Private-HashiCorp-Vault",
+                identifier: "vault_private_k8s",
+                description: "Internal ClusterIP Vault reached privately via Harness Delegate (never exposed to public internet)",
+                orgIdentifier: $org,
+                projectIdentifier: $proj,
+                type: "Vault",
+                spec: {
+                    vaultUrl: $url,
+                    authToken: "vault_private_root_token",
+                    basePath: "secret",
+                    accessType: "TOKEN",
+                    default: false,
+                    readOnly: true,
+                    renewalIntervalMinutes: 60,
+                    secretEngineManuallyConfigured: true,
+                    secretEngineName: "secret",
+                    secretEngineVersion: 2,
+                    executeOnDelegate: true,
+                    delegateSelectors: [$del]
+                }
+            }
+        }')
+    harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${VAULT_CONN_JSON}" >/dev/null 2>&1 \
+        || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${VAULT_CONN_JSON}" >/dev/null
+    echo "       connector vault_private_k8s verified via delegate '${DELEGATE_NAME}'"
+    # Recreate vault_observability_key if switching from cloud fallback to private Vault
+    harness_api DELETE "${BASE_URL}/ng/api/v2/secrets/vault_observability_key?${NG_SCOPE}" >/dev/null 2>&1 || true
+    upsert_secret_text "vault_observability_key" "vault_observability_key" "vault_private_k8s" "Reference" "platform/observability#api_key"
+else
+    echo "       k8s (${K8S_NAMESPACE}) offline — backing vault_observability_key with AWS Secrets Manager OIDC for Cloud runtime"
+    echo "       (Start your k8s delegate cluster and re-run ./scripts/setup.sh anytime to switch to Private Vault)"
+    SM_TARGET="harnessSecretManager"
+    [[ -n "${AWS_ROLE_ARN}" ]] && SM_TARGET="aws_secrets_manager"
+    upsert_secret_text "vault_observability_key" "${NAME_PREFIX}_observability_key" "${SM_TARGET}" "Inline" "otlp-external-sm-demo-key"
 fi
 
 # --- Step 4: IaCM Variable Set (TFC Variable Set replacement) ---
@@ -302,11 +336,12 @@ ENV_VARS_JSON=$(jq -n --arg ca "${CUSTOM_CA_BUNDLE_PATH}" '
         SSL_CERT_FILE:  {key: "SSL_CERT_FILE",  value: $ca, value_type: "string"}
       } else {} end)
 ')
+# Note: IaCM Variable Set API uses `"provisioner": "terraform"` for all HCL variable sets (shared by OpenTofu & Terraform workspaces).
 VARSET_JSON=$(jq -n --argjson envvars "${ENV_VARS_JSON}" '{
     identifier: "platform_shared_secrets",
     name: "Platform Shared Secrets & Tags",
-    description: "Shared OpenTofu Variable Set backed by Private Vault (via Delegate) and AWS Secrets Manager (via OIDC)",
-    provisioner: "opentofu",
+    description: "Shared OpenTofu Variable Set backed by Private Vault / AWS Secrets Manager",
+    provisioner: "terraform",
     environment_variables: $envvars,
     terraform_variables: {
         cost_center:            {key: "cost_center",            value: "CC-1042",                                     value_type: "string"},
@@ -316,9 +351,7 @@ VARSET_JSON=$(jq -n --argjson envvars "${ENV_VARS_JSON}" '{
     }
 }')
 harness_api POST "${IACM_API}/variable-set" -d "${VARSET_JSON}" >/dev/null 2>&1 \
-    || harness_api POST "${IACM_API}/variable-sets" -d "${VARSET_JSON}" >/dev/null 2>&1 \
-    || harness_api PUT "${IACM_API}/variable-set/platform_shared_secrets" -d "${VARSET_JSON}" >/dev/null 2>&1 \
-    || true
+    || harness_api PUT "${IACM_API}/variable-set/platform_shared_secrets" -d "${VARSET_JSON}" >/dev/null
 echo "       platform_shared_secrets ready"
 
 # --- Step 5: Create Two Serverless OpenTofu Workspaces ---
@@ -339,6 +372,7 @@ workspace_payload() {
             provisioner_version: $ver,
             provider_connector: $aws,
             provider_connectors: [{connector_ref: $aws, type: "aws"}],
+            repository: $repo,
             repository_branch: "main",
             repository_connector: $git,
             repository_path: $path,
@@ -347,7 +381,7 @@ workspace_payload() {
             variable_sets: ["platform_shared_secrets"],
             terraform_variables: ($tfvars | vars),
             environment_variables: $envvars
-        } + (if $repo != "" then {repository: $repo} else {} end)'
+        }'
 }
 
 WS1_VARS=$(jq -n --arg region "${AWS_REGION}" --arg prefix "${NAME_PREFIX}" \
@@ -432,5 +466,5 @@ curl -sf -X POST "${BASE_URL}/pipeline/api/triggers?${NG_SCOPE}&targetIdentifier
 echo "       trigger weekday_tofu_drift configured"
 
 echo ""
-echo "==> Setup complete in dedicated project '${PROJECT_ID}'!"
+echo "==> Setup complete in dedicated project '${PROJECT_ID}' (runtime: ${EFFECTIVE_RUNTIME})!"
 echo "    Next: ./scripts/seed-history.sh"

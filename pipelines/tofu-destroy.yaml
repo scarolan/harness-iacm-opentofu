@@ -12,11 +12,7 @@ pipeline:
         identifier: opentofu_destroy
         type: IACM
         spec:
-          infrastructure:
-            type: KubernetesDirect
-            spec:
-              connectorRef: __K8S_CONNECTOR__
-              namespace: __K8S_NAMESPACE__
+__RUNTIME_SPEC__
           workspace: <+input>.default(tofu_aws_app)
           execution:
             steps:

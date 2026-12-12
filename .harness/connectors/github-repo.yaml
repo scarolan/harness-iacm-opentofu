@@ -7,7 +7,7 @@ connector:
   type: Github
   spec:
     url: https://github.com/scarolan/harness-iacm-opentofu
-    connectionType: Repo
+    type: Repo
     validationRepo: ""
     authentication:
       type: Http
