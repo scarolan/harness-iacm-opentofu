@@ -17,6 +17,7 @@ terraform {
     key_provider "aws_kms" "cmk" {
       kms_key_id = var.state_kms_key_arn
       region     = var.aws_region
+      key_spec   = "AES_256"
     }
 
     method "aes_gcm" "state_encryption" {

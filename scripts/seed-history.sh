@@ -18,7 +18,14 @@ fi
 source "${REPO_ROOT}/.env"
 
 AUTO_APPROVE="false"
-[[ "${1:-}" == "--auto-approve" ]] && AUTO_APPROVE="true"
+FROM_STEP=1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --auto-approve) AUTO_APPROVE="true"; shift ;;
+        --from-step) FROM_STEP="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
 
 BASE_URL="${HARNESS_BASE_URL:-https://app.harness.io}"
 CLI_PROFILE="${HARNESS_CLI_PROFILE:-default}"
@@ -112,36 +119,46 @@ set_ws1_vars() {
 echo "==> Seeding TFC -> Harness IaCM + OpenTofu demo history (project: ${PROJECT_ID}, auto_approve: ${AUTO_APPROVE})"
 echo ""
 
-echo "[1/5] Provisioning Workspace 1: tofu_aws_app (Serverless Core Stack)..."
-EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_aws_app")
-echo "       Execution: ${EXEC_ID}"
-wait_for_completion "${EXEC_ID}" 1200
+if [[ "${FROM_STEP}" -le 1 ]]; then
+    echo "[1/5] Provisioning Workspace 1: tofu_aws_app (Serverless Core Stack)..."
+    EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_aws_app")
+    echo "       Execution: ${EXEC_ID}"
+    wait_for_completion "${EXEC_ID}" 1200
+    echo ""
+fi
 
-echo ""
-echo "[2/5] Provisioning Workspace 2: tofu_encrypted_state (S3 + OpenTofu client-side KMS encryption)..."
-EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_encrypted_state")
-echo "       Execution: ${EXEC_ID}"
-wait_for_completion "${EXEC_ID}" 1200
+if [[ "${FROM_STEP}" -le 2 ]]; then
+    echo "[2/5] Provisioning Workspace 2: tofu_encrypted_state (S3 + OpenTofu client-side KMS encryption)..."
+    EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_encrypted_state")
+    echo "       Execution: ${EXEC_ID}"
+    wait_for_completion "${EXEC_ID}" 1200
+    echo ""
+fi
 
-echo ""
-echo "[3/5] Seeding blocked Sentinel-to-OPA run (PROVISIONED 500/500 + unencrypted DynamoDB)..."
-set_ws1_vars "PROVISIONED" "false"
-EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_aws_app")
-echo "       Execution: ${EXEC_ID} (expected to FAIL at Sentinel-to-OPA Governance Gate)"
-wait_for_completion "${EXEC_ID}" 300 || true
-set_ws1_vars "PAY_PER_REQUEST" "true"
-echo "       Restored clean variables (PAY_PER_REQUEST, enable_kms_encryption=true)"
+if [[ "${FROM_STEP}" -le 3 ]]; then
+    echo "[3/5] Seeding blocked Sentinel-to-OPA run (PROVISIONED 500/500 + unencrypted DynamoDB)..."
+    set_ws1_vars "PROVISIONED" "false"
+    EXEC_ID=$(execute_for_workspace "tofu_provision" "opentofu_plan" "tofu_aws_app")
+    echo "       Execution: ${EXEC_ID} (expected to FAIL at Sentinel-to-OPA Governance Gate)"
+    wait_for_completion "${EXEC_ID}" 300 || true
+    set_ws1_vars "PAY_PER_REQUEST" "true"
+    echo "       Restored clean variables (PAY_PER_REQUEST, enable_kms_encryption=true)"
+    echo ""
+fi
 
-echo ""
-echo "[4/5] Seeding TFC state migration version in State tab..."
-"${SCRIPT_DIR}/migrate-tfc-state.sh" --demo
+if [[ "${FROM_STEP}" -le 4 ]]; then
+    echo "[4/5] Seeding TFC state migration version in State tab..."
+    "${SCRIPT_DIR}/migrate-tfc-state.sh" --demo
+    echo ""
+fi
 
-echo ""
-echo "[5/5] Injecting out-of-band AWS Lambda tag drift & running drift scan..."
-"${SCRIPT_DIR}/trigger-drift.sh"
-EXEC_ID=$(execute_for_workspace "tofu_drift" "detect_drift" "tofu_aws_app")
-echo "       Drift scan execution: ${EXEC_ID} (expected to end Failed = Drift Detected)"
-wait_for_completion "${EXEC_ID}" 300 || true
+if [[ "${FROM_STEP}" -le 5 ]]; then
+    echo "[5/5] Injecting out-of-band AWS Lambda tag drift & running drift scan..."
+    "${SCRIPT_DIR}/trigger-drift.sh"
+    EXEC_ID=$(execute_for_workspace "tofu_drift" "detect_drift" "tofu_aws_app")
+    echo "       Drift scan execution: ${EXEC_ID} (expected to end Failed = Drift Detected)"
+    wait_for_completion "${EXEC_ID}" 300 || true
+fi
 
 echo ""
 echo "==> Demo history seeded! You are ready to present."
