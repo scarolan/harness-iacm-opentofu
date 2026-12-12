@@ -84,8 +84,8 @@ resource "aws_lambda_function" "dispatcher" {
       UPSTREAM_EVENTS_TABLE  = local.foundation.events_table_name
       ENVIRONMENT            = var.environment
       OBSERVABILITY_ENDPOINT = var.observability_endpoint
-      VAULT_SECRET_HASH      = substr(sha256(var.observability_api_key), 0, 12)
-      ASM_SECRET_HASH        = substr(sha256(var.partner_webhook_secret), 0, 12)
+      VAULT_SECRET_HASH      = nonsensitive(substr(sha256(var.observability_api_key), 0, 12))
+      ASM_SECRET_HASH        = nonsensitive(substr(sha256(var.partner_webhook_secret), 0, 12))
     }
   }
 

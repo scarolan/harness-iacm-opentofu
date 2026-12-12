@@ -5,8 +5,8 @@ locals {
 
   # Store only short SHA-256 prefixes in non-secret metadata to confirm runtime secret resolution
   # from Private Vault and AWS Secrets Manager without exposing sensitive values.
-  vault_secret_fingerprint = substr(sha256(var.observability_api_key), 0, 12)
-  asm_secret_fingerprint   = substr(sha256(var.partner_webhook_secret), 0, 12)
+  vault_secret_fingerprint = nonsensitive(substr(sha256(var.observability_api_key), 0, 12))
+  asm_secret_fingerprint   = nonsensitive(substr(sha256(var.partner_webhook_secret), 0, 12))
 
   module_tags = merge(var.tags, {
     EnterpriseModule  = "encrypted-service/v1.0.0"
