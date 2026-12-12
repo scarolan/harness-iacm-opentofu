@@ -369,11 +369,11 @@ echo "       platform_shared_secrets ready"
 echo "[5/7] Creating OpenTofu ${TOFU_VERSION} workspaces..."
 
 workspace_payload() {
-    local id="$1" name="$2" desc="$3" folder="$4" tfvars_json="$5"
+    local id="$1" name="$2" desc="$3" folder="$4" tfvars_json="$5" extra_env_json="${6:-{}}"
     jq -n --arg id "$id" --arg name "$name" --arg desc "$desc" --arg path "$folder" \
         --arg ver "${TOFU_VERSION}" --arg aws "${AWS_CONNECTOR}" \
         --arg git "${WS_GIT_CONNECTOR}" --arg repo "${WS_REPO}" \
-        --argjson tfvars "$tfvars_json" --argjson envvars "${ENV_VARS_JSON}" '
+        --argjson tfvars "$tfvars_json" --argjson envvars "${ENV_VARS_JSON}" --argjson extraenv "$extra_env_json" '
         def vars: with_entries(.value = {key: .key, value: .value, value_type: "string"});
         {
             identifier: $id,
@@ -391,7 +391,7 @@ workspace_payload() {
             cost_estimation_enabled: true,
             variable_sets: ["platform_shared_secrets"],
             terraform_variables: ($tfvars | vars),
-            environment_variables: $envvars
+            environment_variables: ($envvars + ($extraenv | vars))
         }'
 }
 
@@ -413,9 +413,14 @@ WS2_VARS=$(jq -n --arg region "${AWS_REGION}" --arg prefix "${NAME_PREFIX}" \
     --arg bucket "${STATE_BUCKET}" --arg kms "${STATE_KMS_ALIAS_ARN}" \
     '{aws_region: $region, name_prefix: $prefix, environment: $env, state_bucket: $bucket, state_kms_key_arn: $kms}
      + (if $owner != "" then {owner: $owner} else {} end)')
+# OpenTofu evaluates `backend {}` and `encryption {}` during `tofu init` (before `-var-file` is
+# passed to `plan`), so expose backend/encryption variables as `TF_VAR_*` environment variables too.
+WS2_EXTRA_ENV=$(jq -n --arg region "${AWS_REGION}" --arg prefix "${NAME_PREFIX}" \
+    --arg bucket "${STATE_BUCKET}" --arg kms "${STATE_KMS_ALIAS_ARN}" \
+    '{TF_VAR_aws_region: $region, TF_VAR_name_prefix: $prefix, TF_VAR_state_bucket: $bucket, TF_VAR_state_kms_key_arn: $kms}')
 WS2_BODY=$(workspace_payload "tofu_encrypted_state" "OpenTofu - Serverless Dispatcher (S3 + KMS State)" \
     "BYO AWS S3 backend (use_lockfile) + OpenTofu client-side AWS KMS AES-GCM state & plan encryption" \
-    "terraform/encrypted-s3-state" "${WS2_VARS}")
+    "terraform/encrypted-s3-state" "${WS2_VARS}" "${WS2_EXTRA_ENV}")
 harness_api POST "${IACM_API}/workspaces" -d "${WS2_BODY}" >/dev/null 2>&1 \
     || harness_api PUT "${IACM_API}/workspaces/tofu_encrypted_state" -d "${WS2_BODY}" >/dev/null
 echo "       tofu_encrypted_state (BYO S3 + OpenTofu KMS client-side encryption)"

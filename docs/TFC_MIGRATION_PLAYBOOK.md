@@ -70,7 +70,7 @@ terraform {
   }
 }
 ```
-> **IAM permissions required on the OIDC / Delegate role:** `kms:Encrypt`, `kms:Decrypt`, `kms:GenerateDataKey`, `kms:DescribeKey` on the CMK, plus `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` on the state bucket.
+> **IAM & `init` note:** Grant `kms:Encrypt`, `kms:Decrypt`, `kms:GenerateDataKey`, and `kms:DescribeKey` on the CMK plus `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` on the state bucket. Because OpenTofu evaluates `backend {}` and `encryption {}` during `tofu init` (before `-var-file` is passed to `plan`), expose `TF_VAR_state_bucket` and `TF_VAR_state_kms_key_arn` as workspace/Variable Set **environment variables**.
 
 ---
 
