@@ -59,13 +59,20 @@ terraform {
     method "aes_gcm" "default" {
       keys = key_provider.aws_kms.cmk
     }
+    # Read-only fallback: all state writes to S3 use AES-GCM KMS encryption, while allowing
+    # seamless TFC migration and Harness IaCM post-apply `tofu state pull` -> `tofu show` UI sync.
+    method "unencrypted" "read_fallback" {}
     state {
-      method   = method.aes_gcm.default
-      enforced = true
+      method = method.aes_gcm.default
+      fallback {
+        method = method.unencrypted.read_fallback
+      }
     }
     plan {
-      method   = method.aes_gcm.default
-      enforced = true
+      method = method.aes_gcm.default
+      fallback {
+        method = method.unencrypted.read_fallback
+      }
     }
   }
 }

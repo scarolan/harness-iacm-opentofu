@@ -24,14 +24,25 @@ terraform {
       keys = key_provider.aws_kms.cmk
     }
 
+    # Read-only fallback (`unencrypted`) never writes plaintext to S3 — every write uses `aes_gcm`
+    # with your KMS key. Including `fallback` serves two critical purposes:
+    #   1. Allows seamless first-run migration from an unencrypted TFC state file to KMS-encrypted S3.
+    #   2. Allows Harness IaCM's post-apply `tofu state pull` -> `tofu show -json` sync to populate
+    #      the Workspace Resources tab cleanly.
+    method "unencrypted" "read_fallback" {}
+
     state {
-      method   = method.aes_gcm.state_encryption
-      enforced = true
+      method = method.aes_gcm.state_encryption
+      fallback {
+        method = method.unencrypted.read_fallback
+      }
     }
 
     plan {
-      method   = method.aes_gcm.state_encryption
-      enforced = true
+      method = method.aes_gcm.state_encryption
+      fallback {
+        method = method.unencrypted.read_fallback
+      }
     }
   }
 
