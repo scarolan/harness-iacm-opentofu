@@ -1,0 +1,99 @@
+pipeline:
+  name: OpenTofu - Fast Change (Dev Auto-Apply)
+  identifier: tofu_live_apply
+  projectIdentifier: __PROJECT_ID__
+  orgIdentifier: __ORG_ID__
+  tags:
+    provisioner: opentofu
+    demo: tfc-migration
+  stages:
+    - stage:
+        name: Governed Auto-Apply
+        identifier: governed_auto_apply
+        type: IACM
+        spec:
+          infrastructure:
+            type: KubernetesDirect
+            spec:
+              connectorRef: __K8S_CONNECTOR__
+              namespace: __K8S_NAMESPACE__
+          workspace: <+input>.default(tofu_aws_app)
+          execution:
+            steps:
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Init
+                  identifier: init
+                  timeout: 5m
+                  spec:
+                    command: init
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Plan
+                  identifier: plan
+                  timeout: 5m
+                  spec:
+                    command: plan
+              - step:
+                  type: Run
+                  name: Extract Plan Payload
+                  identifier: summarize_plan
+                  timeout: 1m
+                  spec:
+                    connectorRef: __DOCKER_CONNECTOR__
+                    image: python:3.11-slim
+                    shell: Sh
+                    command: |
+                      python3 - <<'PY' > /tmp/summary.env
+                      import json, shlex
+                      with open("/harness/terraform/plan.json") as f:
+                          plan = json.load(f)
+                      compact = []
+                      for r in plan.get("resource_changes", []):
+                          after = r.get("change", {}).get("after") or {}
+                          compact.append({
+                              "address": r.get("address"),
+                              "type": r.get("type"),
+                              "mode": r.get("mode"),
+                              "change": {
+                                  "actions": r.get("change", {}).get("actions", []),
+                                  "after": {
+                                      "billing_mode": after.get("billing_mode"),
+                                      "read_capacity": after.get("read_capacity"),
+                                      "write_capacity": after.get("write_capacity"),
+                                      "memory_size": after.get("memory_size"),
+                                      "instance_type": after.get("instance_type"),
+                                      "encrypted": after.get("encrypted"),
+                                      "kms_key_id": after.get("kms_key_id"),
+                                      "server_side_encryption": after.get("server_side_encryption"),
+                                      "tags": after.get("tags"),
+                                      "tags_all": after.get("tags_all"),
+                                  },
+                              },
+                          })
+                      print("PLAN_PAYLOAD=" + shlex.quote(json.dumps({"resource_changes": compact}, separators=(",", ":"))))
+                      PY
+                      . /tmp/summary.env
+                      export PLAN_PAYLOAD
+                    outputVariables:
+                      - name: planPayload
+                        type: String
+                        value: PLAN_PAYLOAD
+              - step:
+                  type: Policy
+                  name: Sentinel-to-OPA Governance Gate
+                  identifier: opa_policy_gate
+                  timeout: 2m
+                  spec:
+                    policySets:
+                      - tofu_migration_governance
+                    type: Custom
+                    policySpec:
+                      payload: <+execution.steps.summarize_plan.output.outputVariables.planPayload>
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Apply
+                  identifier: apply
+                  timeout: 5m
+                  spec:
+                    command: apply

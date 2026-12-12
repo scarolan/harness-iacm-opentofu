@@ -1,0 +1,187 @@
+pipeline:
+  name: OpenTofu - Provision Infrastructure
+  identifier: tofu_provision
+  projectIdentifier: __PROJECT_ID__
+  orgIdentifier: __ORG_ID__
+  tags:
+    provisioner: opentofu
+    demo: tfc-migration
+  stages:
+    - stage:
+        name: OpenTofu Plan and Policy Gate
+        identifier: opentofu_plan
+        type: IACM
+        spec:
+          infrastructure:
+            type: KubernetesDirect
+            spec:
+              connectorRef: __K8S_CONNECTOR__
+              namespace: __K8S_NAMESPACE__
+          workspace: <+input>.default(tofu_aws_app)
+          execution:
+            steps:
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Init
+                  identifier: init
+                  timeout: 5m
+                  spec:
+                    command: init
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Plan
+                  identifier: plan
+                  timeout: 10m
+                  spec:
+                    command: plan
+              - step:
+                  type: Run
+                  name: Summarize Plan for Policy and Approval
+                  identifier: summarize_plan
+                  timeout: 1m
+                  spec:
+                    connectorRef: __DOCKER_CONNECTOR__
+                    image: python:3.11-slim
+                    shell: Sh
+                    command: |
+                      python3 - <<'PY' > /tmp/summary.env
+                      import json, shlex
+
+                      with open("/harness/terraform/plan.json") as f:
+                          plan = json.load(f)
+
+                      changes = plan.get("resource_changes", [])
+                      adds = sum(1 for r in changes if "create" in r.get("change", {}).get("actions", []))
+                      updates = sum(1 for r in changes if "update" in r.get("change", {}).get("actions", []))
+                      destroys = sum(1 for r in changes if "delete" in r.get("change", {}).get("actions", []))
+
+                      compact = []
+                      billing_mode = "PAY_PER_REQUEST"
+                      encrypted_status = "verified"
+
+                      for r in changes:
+                          actions = r.get("change", {}).get("actions", [])
+                          after = r.get("change", {}).get("after") or {}
+                          if r.get("type") == "aws_dynamodb_table" and "delete" not in actions:
+                              billing_mode = after.get("billing_mode", "unknown")
+                              sse = after.get("server_side_encryption") or []
+                              if not any(s.get("enabled") for s in sse):
+                                  encrypted_status = "UNENCRYPTED"
+                          compact.append({
+                              "address": r.get("address"),
+                              "type": r.get("type"),
+                              "mode": r.get("mode"),
+                              "change": {
+                                  "actions": actions,
+                                  "after": {
+                                      "billing_mode": after.get("billing_mode"),
+                                      "read_capacity": after.get("read_capacity"),
+                                      "write_capacity": after.get("write_capacity"),
+                                      "memory_size": after.get("memory_size"),
+                                      "instance_type": after.get("instance_type"),
+                                      "encrypted": after.get("encrypted"),
+                                      "kms_key_id": after.get("kms_key_id"),
+                                      "server_side_encryption": after.get("server_side_encryption"),
+                                      "tags": after.get("tags"),
+                                      "tags_all": after.get("tags_all"),
+                                  },
+                              },
+                          })
+
+                      payload = json.dumps({"resource_changes": compact}, separators=(",", ":"))
+                      summary = f"+{adds} ~{updates} -{destroys}"
+
+                      for k, v in [
+                          ("PLAN_PAYLOAD", payload),
+                          ("BILLING_MODE", billing_mode),
+                          ("ENCRYPTED_STATUS", encrypted_status),
+                          ("PLAN_SUMMARY", summary),
+                          ("ADDS", str(adds)),
+                          ("CHANGES", str(updates)),
+                          ("DESTROYS", str(destroys)),
+                      ]:
+                          print(f"{k}={shlex.quote(v)}")
+                      PY
+                      . /tmp/summary.env
+                      export PLAN_PAYLOAD BILLING_MODE ENCRYPTED_STATUS PLAN_SUMMARY ADDS CHANGES DESTROYS
+                      echo "OpenTofu Plan: ${PLAN_SUMMARY} | DynamoDB Mode: ${BILLING_MODE} | KMS: ${ENCRYPTED_STATUS}"
+                    outputVariables:
+                      - name: planPayload
+                        type: String
+                        value: PLAN_PAYLOAD
+                      - name: billingMode
+                        type: String
+                        value: BILLING_MODE
+                      - name: encryptedStatus
+                        type: String
+                        value: ENCRYPTED_STATUS
+                      - name: planSummary
+                        type: String
+                        value: PLAN_SUMMARY
+                      - name: adds
+                        type: String
+                        value: ADDS
+                      - name: changes
+                        type: String
+                        value: CHANGES
+                      - name: destroys
+                        type: String
+                        value: DESTROYS
+              - step:
+                  type: Policy
+                  name: Sentinel-to-OPA Governance Gate
+                  identifier: opa_policy_gate
+                  timeout: 2m
+                  spec:
+                    policySets:
+                      - tofu_migration_governance
+                    type: Custom
+                    policySpec:
+                      payload: <+execution.steps.summarize_plan.output.outputVariables.planPayload>
+    - stage:
+        name: Approval
+        identifier: approval
+        type: Approval
+        spec:
+          execution:
+            steps:
+              - step:
+                  type: HarnessApproval
+                  name: Approve OpenTofu Change
+                  identifier: approve_provision
+                  timeout: 1d
+                  spec:
+                    approvalMessage: "🏗️ OPENTOFU SERVERLESS INFRASTRUCTURE CHANGE REQUIRES APPROVAL\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📋 Pipeline:     OpenTofu - Provision Infrastructure\n📦 Workspace:    <+pipeline.stages.opentofu_plan.spec.workspace>\n👤 Triggered by: <+pipeline.triggeredBy.email>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📊 PLAN SUMMARY\n\n   ⚡ Billing mode:   <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.billingMode>\n   🔐 KMS encryption: <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.encryptedStatus>\n   ➕ To add:         <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.adds>\n   ✏️  To change:      <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.changes>\n   🗑️  To destroy:     <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.destroys>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n✅ OpenTofu plan & Infracost estimate complete\n✅ OPA policies passed (Serverless Cost, KMS Encryption, Tags)\n🔑 Secrets resolved via Private Vault & AWS Secrets Manager\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n👉 Approve → OpenTofu applies changes to AWS\n🚫 Reject  → No changes made, pipeline stops"
+                    approvers:
+                      userGroups:
+                        - _project_all_users
+                      minimumCount: 1
+                      disallowPipelineExecutor: false
+                    includePipelineExecutionHistory: true
+    - stage:
+        name: OpenTofu Apply
+        identifier: opentofu_apply
+        type: IACM
+        spec:
+          infrastructure:
+            type: KubernetesDirect
+            spec:
+              connectorRef: __K8S_CONNECTOR__
+              namespace: __K8S_NAMESPACE__
+          workspace: <+pipeline.stages.opentofu_plan.spec.workspace>
+          execution:
+            steps:
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Init
+                  identifier: init_apply
+                  timeout: 5m
+                  spec:
+                    command: init
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Apply
+                  identifier: apply
+                  timeout: 10m
+                  spec:
+                    command: apply

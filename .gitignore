@@ -1,0 +1,15 @@
+.env
+.DS_Store
+**/.terraform/
+**/.build/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!**/example.tfvars
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc

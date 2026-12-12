@@ -1,0 +1,74 @@
+# Private HashiCorp Vault (ClusterIP ONLY — zero public ingress)
+# Deployed into the same namespace (`harness-ci`) as `se-delegate` on Rancher Desktop (k3s).
+# Demonstrates how Harness IaCM reaches an internal, air-gapped/private Vault via the Delegate
+# without exposing Vault to the public internet or Harness SaaS.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault-private
+  namespace: harness-ci
+  labels:
+    app: vault-private
+    demo: harness-iacm-opentofu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vault-private
+  template:
+    metadata:
+      labels:
+        app: vault-private
+        demo: harness-iacm-opentofu
+    spec:
+      containers:
+        - name: vault
+          # Vault 1.14.x (MPL-2.0 open-source release) running in in-memory dev server mode for
+          # instant, zero-maintenance local demo startup.
+          image: hashicorp/vault:1.14.8
+          args:
+            - server
+            - -dev
+            - -dev-listen-address=0.0.0.0:8200
+            - -dev-root-token-id=$(VAULT_DEV_ROOT_TOKEN_ID)
+          env:
+            - name: VAULT_DEV_ROOT_TOKEN_ID
+              valueFrom:
+                secretKeyRef:
+                  name: vault-private-bootstrap
+                  key: root-token
+          ports:
+            - containerPort: 8200
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /v1/sys/health
+              port: 8200
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault-private
+  namespace: harness-ci
+  labels:
+    app: vault-private
+    demo: harness-iacm-opentofu
+spec:
+  # ClusterIP ONLY: unreachable from the internet or Harness SaaS directly.
+  # Only `se-delegate` inside the VPC/cluster can reach http://vault-private.harness-ci.svc.cluster.local:8200
+  type: ClusterIP
+  selector:
+    app: vault-private
+  ports:
+    - name: http
+      port: 8200
+      targetPort: 8200

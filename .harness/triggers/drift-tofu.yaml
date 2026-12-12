@@ -1,0 +1,23 @@
+trigger:
+  name: Weekday OpenTofu Drift Scan
+  identifier: weekday_tofu_drift
+  enabled: false
+  description: Scheduled drift scan for OpenTofu workspaces (disabled by default on local delegates)
+  orgIdentifier: __ORG_ID__
+  projectIdentifier: __PROJECT_ID__
+  pipelineIdentifier: tofu_drift
+  source:
+    type: Scheduled
+    spec:
+      type: Cron
+      spec:
+        expression: 0 9 * * MON-FRI
+  inputYaml: |
+    pipeline:
+      identifier: tofu_drift
+      stages:
+        - stage:
+            identifier: detect_drift
+            type: IACM
+            spec:
+              workspace: tofu_aws_app

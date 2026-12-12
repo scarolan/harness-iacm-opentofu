@@ -1,0 +1,36 @@
+pipeline:
+  name: OpenTofu - Destroy Infrastructure
+  identifier: tofu_destroy
+  projectIdentifier: __PROJECT_ID__
+  orgIdentifier: __ORG_ID__
+  tags:
+    purpose: cost-safety
+    provisioner: opentofu
+  stages:
+    - stage:
+        name: OpenTofu Destroy
+        identifier: opentofu_destroy
+        type: IACM
+        spec:
+          infrastructure:
+            type: KubernetesDirect
+            spec:
+              connectorRef: __K8S_CONNECTOR__
+              namespace: __K8S_NAMESPACE__
+          workspace: <+input>.default(tofu_aws_app)
+          execution:
+            steps:
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Init
+                  identifier: init
+                  timeout: 5m
+                  spec:
+                    command: init
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Destroy
+                  identifier: destroy
+                  timeout: 10m
+                  spec:
+                    command: destroy

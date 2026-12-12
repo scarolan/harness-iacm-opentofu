@@ -1,0 +1,17 @@
+# Reference GitHub Connector YAML (for workspaces cloning directly from GitHub.com)
+connector:
+  name: GitHub OpenTofu Repo
+  identifier: github_opentofu_repo
+  orgIdentifier: __ORG_ID__
+  projectIdentifier: __PROJECT_ID__
+  type: Github
+  spec:
+    url: https://github.com/scarolan/harness-iacm-opentofu
+    connectionType: Repo
+    validationRepo: ""
+    authentication:
+      type: Http
+      spec:
+        type: Anonymous
+        spec: {}
+    executeOnDelegate: false

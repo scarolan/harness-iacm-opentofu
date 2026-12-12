@@ -1,0 +1,17 @@
+# Legacy TFC Sentinel Policy — Mandatory KMS Encryption
+# Converted to Harness IaCM OPA Rego in `../require-encryption.rego`
+import "tfplan/v2" as tfplan
+
+dynamodb_tables = filter tfplan.resource_changes as _, rc {
+  rc.type is "aws_dynamodb_table" and
+  rc.mode is "managed" and
+  (rc.change.actions contains "create" or rc.change.actions contains "update")
+}
+
+main = rule {
+  all dynamodb_tables as _, tbl {
+    all tbl.change.after.server_side_encryption as _, sse {
+      sse.enabled is true
+    }
+  }
+}

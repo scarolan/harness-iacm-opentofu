@@ -1,0 +1,121 @@
+# TFC (HCP Terraform) → Harness IaCM + OpenTofu Migration Playbook
+
+Engineering reference guide for platform and SRE teams migrating from **HCP Terraform (Terraform Cloud)** to **Harness IaCM** and **OpenTofu**.
+
+---
+
+## 1. Concept & RBAC Rosetta Stone
+
+| HCP Terraform (TFC) | Harness IaCM + OpenTofu | Migration Notes |
+|---|---|---|
+| **TFC Organization** | **Harness Organization** | Org Admins manage projects, templates, connectors, and shared Variable Sets within their organization without requiring Account Admin access. |
+| **TFC Project** | **Harness Project** | Group workspaces by domain or environment (`iacm_opentofu`, `shared_network`, `serverless_platform`). |
+| **TFC Workspace** | **IaCM Workspace** | 1:1 mapping to an isolated OpenTofu state file. |
+| **TFC Variable Set** | **IaCM Variable Set** | Scoped at Account, Org, or Project level; supports plaintext variables and external secret references (HashiCorp Vault, AWS Secrets Manager, etc.). |
+| **TFC Private Registry** | **IaCM Module Registry** | Publishes internal Git-backed OpenTofu/Terraform modules by semantic version tag (`v1.0.0`). |
+| **TFC Agents** | **Harness Delegate** | Runs inside your VPC / Kubernetes cluster (`KubernetesDirect`) with full control over container image, CA certs, IAM role (IRSA), and private network routing. |
+| **Sentinel Policy Sets** | **Harness Policy Management (OPA)** | Open-standard Rego policies evaluated on Workspace Save (design-time), Plan JSON (pre-apply), and Pipeline Save/Run. |
+| **State Access Control** | **`iac_workspace_accessstate`** | Distinct permission from `Plan` / `Apply` so engineers can execute pipelines without downloading raw `.tfstate`. |
+
+---
+
+## 2. Extracting & Migrating State Files
+
+### Option A: Migrate to Harness-Managed Encrypted State (Fastest Off-Ramp)
+1. **Pull state from TFC:**
+   ```bash
+   terraform state pull > terraform.tfstate
+   ```
+2. **Remove the TFC `cloud {}` / `backend "remote" {}` block** from your `.tf` files (Harness manages AES-256 encrypted state automatically when no `backend` block is present).
+3. **Upload state to the target Harness IaCM workspace** (requires `iac_workspace_accessstate`):
+   ```bash
+   curl -fsSL -X POST \
+     "${HARNESS_BASE_URL}/gateway/iacm/api/orgs/${ORG_ID}/projects/${PROJECT_ID}/workspaces/${WORKSPACE_ID}/terraform-backend?accountIdentifier=${HARNESS_ACCOUNT_ID}" \
+     -H "x-api-key: ${HARNESS_API_KEY}" \
+     -H "Content-Type: application/json" \
+     --data-binary "@terraform.tfstate"
+   ```
+   *(Or copy the `backend "http"` snippet from the workspace's **CLI Integration** tab and run `tofu init -migrate-state` locally.)*
+4. **Validate:** Trigger an OpenTofu **Plan** in Harness IaCM and verify **`0 to add, 0 to change, 0 to destroy`**.
+
+### Option B: Migrate to Customer AWS S3 + KMS Client-Side Encryption (OpenTofu 1.8+)
+OpenTofu supports **variables inside `backend` blocks**, **native S3 lockfiles (`use_lockfile = true`)**, and **client-side AES-GCM KMS state & plan encryption**:
+
+```hcl
+terraform {
+  backend "s3" {
+    bucket       = var.state_bucket
+    key          = "workspaces/${var.service_name}/terraform.tfstate"
+    region       = var.aws_region
+    use_lockfile = true
+  }
+
+  encryption {
+    key_provider "aws_kms" "cmk" {
+      kms_key_id = var.state_kms_key_arn
+      region     = var.aws_region
+    }
+    method "aes_gcm" "default" {
+      keys = key_provider.aws_kms.cmk
+    }
+    state {
+      method   = method.aes_gcm.default
+      enforced = true
+    }
+    plan {
+      method   = method.aes_gcm.default
+      enforced = true
+    }
+  }
+}
+```
+> **IAM permissions required on the OIDC / Delegate role:** `kms:Encrypt`, `kms:Decrypt`, `kms:GenerateDataKey`, `kms:DescribeKey` on the CMK, plus `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket` on the state bucket.
+
+---
+
+## 3. Cross-Workspace State Sharing Guidance
+
+**Avoid pointing multiple workspaces at a single shared writable `.tfstate` file.** Doing so causes state lock collisions during concurrent pipeline runs and causes each workspace to treat the other's resources as drift or deletions.
+
+Instead, keep **one state file per workspace** and share upstream outputs read-only:
+
+1. **Decoupled Cloud Parameter / Variable Set (Recommended):** Producer workspace writes shared identifiers (`kms_key_arn`, `events_table_name`, `vpc_id`) to KMS-encrypted AWS SSM Parameter Store (`aws_ssm_parameter`), and downstream workspaces read `data "aws_ssm_parameter"`. See [`terraform/app-stack/main.tf`](../terraform/app-stack/main.tf) and [`terraform/encrypted-s3-state/main.tf`](../terraform/encrypted-s3-state/main.tf).
+2. **`data "terraform_remote_state"` (1:1 replacement for `tfe_outputs`):**
+   - **S3 backend:** Point `data "terraform_remote_state"` at the producer's S3 state key with read-only IAM permissions.
+   - **Harness-managed state:** Copy the HTTP backend URL from the producer workspace's **CLI Integration** tab and pass `TF_HTTP_USERNAME=harness` and `TF_HTTP_PASSWORD=<read-only-service-account-token>` via an IaCM Variable Set.
+
+---
+
+## 4. OpenTofu Provider & Module Compatibility
+
+- **Zero HCL Changes for Providers:** OpenTofu's default registry (`registry.opentofu.org`) resolves existing provider namespaces (`hashicorp/aws`, `hashicorp/vault`, `hashicorp/archive`, `newrelic/newrelic`, `sumologic/sumologic`, `datadog/datadog`, etc.) with no `.tf` modifications.
+- **State Compatibility:** Terraform `1.5.x`–`1.9.x` state v4 files are drop-in compatible with OpenTofu `1.8+`. When enabling OpenTofu client-side `encryption {}` on an existing unencrypted state file, include a temporary `fallback {}` block for the first apply, then set `enforced = true`.
+- **Multi-Platform Provider Lockfiles:** Generate `.terraform.lock.hcl` across developer and runner architectures:
+  ```bash
+  tofu providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
+  ```
+- **Official Documentation Links:**
+  - OpenTofu Migration Guide: https://opentofu.org/docs/intro/migration/
+  - OpenTofu State & Plan Encryption: https://opentofu.org/docs/language/state/encryption/
+  - Harness IaCM State Migration: https://developer.harness.io/docs/infra-as-code-management/workspaces/migrate-to-iacm/
+  - Harness IaCM Variable Sets: https://developer.harness.io/docs/infra-as-code-management/configuration-management/variable-sets/
+
+---
+
+## 5. Sentinel → OPA (Rego) Translation Cheat Sheet
+
+Both TFC Sentinel (`tfplan/v2`) and Harness OPA inspect the standard JSON plan output (`resource_changes[]`).
+
+| Concept | TFC Sentinel (`tfplan/v2`) | Harness OPA (`Rego`) |
+|---|---|---|
+| Entrypoint | `main = rule { ... }` (must return `true`) | `deny[msg] { ... }` (blocks when `deny` is non-empty; `msg` renders in UI) |
+| Iterate resources | `filter tfplan.resource_changes as _, rc { ... }` | `resource := input.resource_changes[_]` |
+| Post-change attributes | `rc.change.after.<attr>` | `resource.change.after.<attr>` |
+| Set membership | `val in ["PAY_PER_REQUEST"]` | `import future.keywords.in` + `val in {"PAY_PER_REQUEST"}` |
+| Developer feedback | Boolean `false` unless `print()` added | Formatted `msg := sprintf("⛔ BLOCKED: ...", [...])` shown directly on the step |
+
+Working side-by-side examples in [`policies/sentinel-originals/`](../policies/sentinel-originals/) and [`policies/`](../policies/):
+- `restrict-cost-and-sizing.sentinel` → `restrict-cost-and-sizing.rego`
+- `require-kms-encryption.sentinel` → `require-encryption.rego`
+- `require-mandatory-tags.sentinel` → `require-tags.rego`
+- `workspace-opentofu-only.rego` (Design-Time governance on Workspace Save)
