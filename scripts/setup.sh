@@ -369,7 +369,8 @@ echo "       platform_shared_secrets ready"
 echo "[5/7] Creating OpenTofu ${TOFU_VERSION} workspaces..."
 
 workspace_payload() {
-    local id="$1" name="$2" desc="$3" folder="$4" tfvars_json="$5" extra_env_json="${6:-{}}"
+    local id="$1" name="$2" desc="$3" folder="$4" tfvars_json="$5" extra_env_json="${6:-}"
+    [[ -z "${extra_env_json}" ]] && extra_env_json="{}"
     jq -n --arg id "$id" --arg name "$name" --arg desc "$desc" --arg path "$folder" \
         --arg ver "${TOFU_VERSION}" --arg aws "${AWS_CONNECTOR}" \
         --arg git "${WS_GIT_CONNECTOR}" --arg repo "${WS_REPO}" \
