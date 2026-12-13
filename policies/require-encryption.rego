@@ -10,7 +10,7 @@ deny[msg] {
     sse_list := object.get(resource.change.after, "server_side_encryption", [])
     count([s | s := sse_list[_]; s.enabled == true]) == 0
     msg := sprintf(
-        "⛔ BLOCKED [Encryption]: DynamoDB table %s must enable customer-managed KMS server_side_encryption.",
+        "⛔ BLOCKED [Encryption]: DynamoDB table %s must enable KMS server_side_encryption.",
         [resource.address]
     )
 }

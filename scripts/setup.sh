@@ -9,7 +9,8 @@
 #   5. Creates two serverless OpenTofu workspaces:
 #        - `tofu_aws_app` (Harness-managed AES-256 encrypted state + fast serverless AWS stack)
 #        - `tofu_encrypted_state` (BYO AWS S3 + OpenTofu client-side AWS KMS AES-GCM `encryption {}`)
-#   6. Creates Sentinel-to-OPA policies & `tofu_migration_governance` policy set
+#   6. Creates Sentinel-to-OPA policies + native IaCM policy sets (`tofu_plan_governance`, After
+#      Terraform Plan; `tofu_workspace_governance`, Workspace On Save)
 #   7. Creates parameterized OpenTofu pipelines (`cloud` or `k8s` runtime) + workspace defaults
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,6 +72,15 @@ else
     EFFECTIVE_RUNTIME="${RUNTIME_MODE}"
 fi
 
+# A local k8s runner downloads OpenTofu from get.opentofu.org at Init. Behind a
+# TLS-inspecting proxy (corporate SSL inspection) that fails with
+# "x509: certificate signed by unknown authority". Warn early.
+if [[ "${EFFECTIVE_RUNTIME}" == "k8s" ]] && ! curl -sSf -o /dev/null --max-time 10 https://get.opentofu.org/install-opentofu.sh 2>/dev/null; then
+    echo "WARN: https://get.opentofu.org failed TLS verification from this machine. If a TLS-inspecting"
+    echo "      proxy is on, k8s runs will fail at Init (x509). Turn the proxy off for the demo, or add its"
+    echo "      root CA to the delegate's build pods. See docs/SETUP.md."
+fi
+
 harness_api() {
     local method="$1" url="$2"
     shift 2
@@ -83,7 +93,6 @@ harness_api() {
 
 upsert_secret_text() {
     local id="$1" name="$2" sm="$3" val_type="$4" val="$5"
-    local build_payload
     build_payload() {
         jq -n --arg id "$id" --arg nm "$1" --arg org "${ORG_ID}" --arg proj "${PROJECT_ID}" \
             --arg sm "$sm" --arg vt "$val_type" --arg v "$val" '{
@@ -101,6 +110,10 @@ upsert_secret_text() {
                 }
             }'
     }
+    # Create; else update in place; else create under a timestamped name. The last case is
+    # for AWS Secrets Manager: a deleted ASM secret keeps its name reserved during its
+    # recovery window, so re-creating the same name fails (teardown.sh force-deletes the
+    # demo's ASM secrets to avoid this, but older teardowns did not).
     harness_api POST "${BASE_URL}/ng/api/v2/secrets?${NG_SCOPE}" -d "$(build_payload "${name}")" >/dev/null 2>&1 \
         || harness_api PUT "${BASE_URL}/ng/api/v2/secrets/${id}?${NG_SCOPE}" -d "$(build_payload "${name}")" >/dev/null 2>&1 \
         || harness_api POST "${BASE_URL}/ng/api/v2/secrets?${NG_SCOPE}" -d "$(build_payload "${name}_$(date +%s)")" >/dev/null
@@ -153,17 +166,24 @@ PY
 }
 
 upsert_pipeline() {
-    local file="${REPO_ROOT}/pipelines/$1.yaml" id rendered
+    local file="${REPO_ROOT}/pipelines/$1.yaml" id rendered resp
     id=$(sed -n 's/^  identifier: *//p' "${file}" | head -1)
     rendered=$(render_template "${file}")
-    curl -sf -X POST "${BASE_URL}/pipeline/api/pipelines/v2?${NG_SCOPE}" \
-        -H "x-api-key: ${HARNESS_API_KEY}" \
-        -H "Content-Type: application/yaml" \
-        --data-binary "${rendered}" >/dev/null 2>&1 \
-    || curl -sf -X PUT "${BASE_URL}/pipeline/api/pipelines/v2/${id}?${NG_SCOPE}" \
-        -H "x-api-key: ${HARNESS_API_KEY}" \
-        -H "Content-Type: application/yaml" \
-        --data-binary "${rendered}" >/dev/null
+    # Update in place if the pipeline exists (teardown keeps pipelines), else create.
+    if curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/pipeline/api/pipelines/${id}?${NG_SCOPE}" \
+            -H "x-api-key: ${HARNESS_API_KEY}" | grep -q '^200$'; then
+        resp=$(curl -s -X PUT "${BASE_URL}/pipeline/api/pipelines/v2/${id}?${NG_SCOPE}" \
+            -H "x-api-key: ${HARNESS_API_KEY}" -H "Content-Type: application/yaml" --data-binary "${rendered}")
+    else
+        resp=$(curl -s -X POST "${BASE_URL}/pipeline/api/pipelines/v2?${NG_SCOPE}" \
+            -H "x-api-key: ${HARNESS_API_KEY}" -H "Content-Type: application/yaml" --data-binary "${rendered}")
+    fi
+    # A governance deny also returns status SUCCESS, so check governanceMetadata too.
+    if ! jq -e '.status == "SUCCESS" and (.data.governanceMetadata.deny // false | not)' <<< "${resp}" >/dev/null 2>&1; then
+        echo "ERROR: could not save pipeline ${id}:"
+        jq -r '[.message // empty, (.metadata.schemaErrors[]?.messageWithFQN // empty)] | unique | .[]' <<< "${resp}" 2>/dev/null || echo "${resp}"
+        exit 1
+    fi
     echo "       pipeline ${id} (runtime: ${EFFECTIVE_RUNTIME})"
 }
 
@@ -318,7 +338,7 @@ if [[ "${K8S_AVAILABLE}" == "true" ]]; then
                     accessType: "TOKEN",
                     default: false,
                     readOnly: true,
-                    renewalIntervalMinutes: 60,
+                    renewalIntervalMinutes: 0,  # required for a root token (dev-mode Vault)
                     secretEngineManuallyConfigured: true,
                     secretEngineName: "secret",
                     secretEngineVersion: 2,
@@ -330,12 +350,28 @@ if [[ "${K8S_AVAILABLE}" == "true" ]]; then
     harness_api POST "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${VAULT_CONN_JSON}" >/dev/null 2>&1 \
         || harness_api PUT "${BASE_URL}/ng/api/connectors?accountIdentifier=${HARNESS_ACCOUNT_ID}" -d "${VAULT_CONN_JSON}" >/dev/null
     echo "       connector vault_private_k8s verified via delegate '${DELEGATE_NAME}'"
-    # Recreate vault_observability_key if switching from cloud fallback to private Vault
+else
+    echo "       k8s (${K8S_NAMESPACE}) offline: no Private Vault deployed"
+fi
+
+# Bind vault_observability_key. A Vault reached only through the Delegate resolves
+# for runs on the Kubernetes runtime (inside the cluster) only. A Harness Cloud
+# runner gets an unresolved ${ngSecretManagerFunctor...} placeholder with a new
+# token on every run, so the secret's fingerprint (and every plan) would change
+# on each run. On Cloud, back the secret with AWS Secrets Manager instead.
+if [[ "${K8S_AVAILABLE}" == "true" && "${EFFECTIVE_RUNTIME}" == "k8s" ]]; then
+    # Recreate the secret in case it was previously backed by AWS Secrets Manager
     harness_api DELETE "${BASE_URL}/ng/api/v2/secrets/vault_observability_key?${NG_SCOPE}" >/dev/null 2>&1 || true
     upsert_secret_text "vault_observability_key" "vault_observability_key" "vault_private_k8s" "Reference" "platform/observability#api_key"
 else
-    echo "       k8s (${K8S_NAMESPACE}) offline — backing vault_observability_key with AWS Secrets Manager OIDC for Cloud runtime"
-    echo "       (Start your k8s delegate cluster and re-run ./scripts/setup.sh anytime to switch to Private Vault)"
+    if [[ "${K8S_AVAILABLE}" == "true" ]]; then
+        echo "       runtime is cloud: Cloud runners can't resolve a Delegate-only Vault secret,"
+        echo "       so vault_observability_key is backed by AWS Secrets Manager (set RUNTIME_MODE=k8s for Private Vault)"
+    else
+        echo "       backing vault_observability_key with AWS Secrets Manager OIDC for Cloud runtime"
+        echo "       (Start your k8s delegate cluster and re-run ./scripts/setup.sh anytime to switch to Private Vault)"
+    fi
+    harness_api DELETE "${BASE_URL}/ng/api/v2/secrets/vault_observability_key?${NG_SCOPE}" >/dev/null 2>&1 || true
     SM_TARGET="harnessSecretManager"
     [[ -n "${AWS_ROLE_ARN}" ]] && SM_TARGET="aws_secrets_manager"
     upsert_secret_text "vault_observability_key" "${NAME_PREFIX}_observability_key" "${SM_TARGET}" "Inline" "otlp-external-sm-demo-key"
@@ -429,12 +465,17 @@ harness_api POST "${IACM_API}/workspaces" -d "${WS2_BODY}" >/dev/null 2>&1 \
     || harness_api PUT "${IACM_API}/workspaces/tofu_encrypted_state" -d "${WS2_BODY}" >/dev/null
 echo "       tofu_encrypted_state (BYO S3 + OpenTofu KMS client-side encryption)"
 
-# --- Step 6: Sentinel-to-OPA Policies & Policy Set ---
-echo "[6/7] Configuring Sentinel-to-OPA policies (tofu_migration_governance)..."
+# --- Step 6: Sentinel-to-OPA Policies & native IaCM Policy Sets ---
+# Native IaCM policy sets are evaluated by the platform, not by a pipeline step, so no
+# pipeline can skip them:
+#   - tofu_plan_governance      (Terraform Plan, After Terraform Plan): input is the plan JSON
+#   - tofu_workspace_governance (Workspace, On Save): input.workspace is the workspace config
+echo "[6/7] Configuring Sentinel-to-OPA policies & native IaCM policy sets..."
 for pol in \
     "tofu_restrict_cost_sizing|Restrict Serverless & Compute Sizing (Ex-Sentinel)|restrict-cost-and-sizing.rego" \
     "tofu_require_encryption|Require KMS Encryption (Ex-Sentinel)|require-encryption.rego" \
-    "tofu_require_tags|Require Mandatory Tags (Ex-Sentinel)|require-tags.rego"
+    "tofu_require_tags|Require Mandatory Tags (Ex-Sentinel)|require-tags.rego" \
+    "tofu_workspace_opentofu_only|Workspaces Must Use OpenTofu|workspace-opentofu-only.rego"
 do
     IFS='|' read -r pid pname pfile <<< "${pol}"
     P_BODY=$(jq -n --arg id "${pid}" --arg name "${pname}" --rawfile rego "${REPO_ROOT}/policies/${pfile}" \
@@ -444,21 +485,32 @@ do
     echo "       policy ${pid}"
 done
 
-harness_api POST "${BASE_URL}/pm/api/v1/policysets?${NG_SCOPE}" \
-    -d '{"identifier": "tofu_migration_governance", "name": "TFC Sentinel-to-OPA Governance", "action": "onstep", "type": "custom", "enabled": true}' >/dev/null 2>&1 || true
-harness_api PATCH "${BASE_URL}/pm/api/v1/policysets/tofu_migration_governance?${NG_SCOPE}" \
-    -d '{
-        "name": "TFC Sentinel-to-OPA Governance",
-        "enabled": true,
-        "action": "onstep",
-        "type": "custom",
-        "policies": [
-            {"identifier": "tofu_restrict_cost_sizing", "severity": "error"},
-            {"identifier": "tofu_require_encryption",   "severity": "error"},
-            {"identifier": "tofu_require_tags",         "severity": "error"}
-        ]
-    }' >/dev/null
-echo "       policy set tofu_migration_governance attached"
+# upsert_policy_set <id> <name> <type> <action> <policy ids...>
+# POST ignores the policies list, so policies are always attached with a PATCH.
+upsert_policy_set() {
+    local sid="$1" sname="$2" stype="$3" saction="$4"
+    shift 4
+    local body
+    body=$(jq -n --arg id "${sid}" --arg name "${sname}" --arg type "${stype}" --arg action "${saction}" \
+        '{identifier: $id, name: $name, type: $type, action: $action, enabled: true}')
+    harness_api POST "${BASE_URL}/pm/api/v1/policysets?${NG_SCOPE}" -d "${body}" >/dev/null 2>&1 || true
+    body=$(jq -n --arg name "${sname}" --arg type "${stype}" --arg action "${saction}" \
+        '{name: $name, type: $type, action: $action, enabled: true,
+          policies: [$ARGS.positional[] | {identifier: ., severity: "error"}]}' --args "$@")
+    harness_api PATCH "${BASE_URL}/pm/api/v1/policysets/${sid}?${NG_SCOPE}" -d "${body}" >/dev/null
+    echo "       policy set ${sid} (${stype}/${saction}): $*"
+}
+
+upsert_policy_set tofu_plan_governance "TFC Sentinel-to-OPA Governance (After Plan)" \
+    terraformPlan afterTerraformPlan \
+    tofu_restrict_cost_sizing tofu_require_encryption tofu_require_tags
+upsert_policy_set tofu_workspace_governance "Workspace Guardrails (On Save)" \
+    workspace onsave \
+    tofu_workspace_opentofu_only
+
+# Earlier versions of this demo used a custom-step policy set; remove it so there is one
+# source of truth.
+harness_api DELETE "${BASE_URL}/pm/api/v1/policysets/tofu_migration_governance?${NG_SCOPE}" >/dev/null 2>&1 || true
 
 # --- Step 7: Create Pipelines, Bind Workspace Defaults & Trigger ---
 echo "[7/7] Creating OpenTofu pipelines & setting workspace defaults..."

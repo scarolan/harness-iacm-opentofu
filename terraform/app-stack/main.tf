@@ -76,8 +76,9 @@ module "core_service" {
   }
 }
 
-# 4. Serverless Event Table (PAY_PER_REQUEST = $0 idle; switching to PROVISIONED 500/500 triggers
-#    a ~$335/mo Infracost spike and is blocked by the Sentinel-to-OPA cost policy).
+# 4. Serverless Event Table (PAY_PER_REQUEST = $0 idle). Switching to PROVISIONED 500/500 is blocked
+#    by the Sentinel-to-OPA cost policy at the Plan step. Infracost prices it at about +$306/mo, but a
+#    denied plan stops before cost estimation runs, so the blocked run itself has no estimate.
 resource "aws_dynamodb_table" "events" {
   name           = "${var.name_prefix}-${var.environment}-events"
   billing_mode   = var.dynamodb_billing_mode

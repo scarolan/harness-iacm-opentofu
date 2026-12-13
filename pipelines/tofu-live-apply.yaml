@@ -14,6 +14,8 @@ pipeline:
         spec:
 __RUNTIME_SPEC__
           workspace: <+input>.default(tofu_aws_app)
+          # Dev auto-apply: no approval. Governance still runs: the project's Terraform Plan
+          # policy set is evaluated after the Plan step, and a deny stops the run before Apply.
           execution:
             steps:
               - step:
@@ -31,71 +33,22 @@ __RUNTIME_SPEC__
                   spec:
                     command: plan
               - step:
-                  type: Run
-                  name: Extract Plan Payload
-                  identifier: summarize_plan
-                  timeout: 1m
-                  spec:
-__RUN_IMAGE_SPEC__
-                    shell: Sh
-                    command: |
-                      PLAN_FILE=""
-                      for candidate in /harness/terraform/plan.json /harness/plan.json plan.json; do
-                        if [ -f "$candidate" ]; then PLAN_FILE="$candidate"; break; fi
-                      done
-                      if [ -z "$PLAN_FILE" ]; then
-                        PLAN_FILE=$(find /harness -name "plan.json" 2>/dev/null | head -1)
-                      fi
-                      python3 - "$PLAN_FILE" <<'PY' > /tmp/summary.env
-                      import json, shlex, sys
-                      with open(sys.argv[1]) as f:
-                          plan = json.load(f)
-                      compact = []
-                      for r in plan.get("resource_changes", []):
-                          after = r.get("change", {}).get("after") or {}
-                          compact.append({
-                              "address": r.get("address"),
-                              "type": r.get("type"),
-                              "mode": r.get("mode"),
-                              "change": {
-                                  "actions": r.get("change", {}).get("actions", []),
-                                  "after": {
-                                      "billing_mode": after.get("billing_mode"),
-                                      "read_capacity": after.get("read_capacity"),
-                                      "write_capacity": after.get("write_capacity"),
-                                      "memory_size": after.get("memory_size"),
-                                      "instance_type": after.get("instance_type"),
-                                      "encrypted": after.get("encrypted"),
-                                      "kms_key_id": after.get("kms_key_id"),
-                                      "server_side_encryption": after.get("server_side_encryption"),
-                                      "tags": after.get("tags") or {},
-                                      "tags_all": after.get("tags_all") or {},
-                                  },
-                              },
-                          })
-                      print("PLAN_PAYLOAD=" + shlex.quote(json.dumps({"resource_changes": compact}, separators=(",", ":"))))
-                      PY
-                      . /tmp/summary.env
-                      export PLAN_PAYLOAD
-                    outputVariables:
-                      - name: planPayload
-                        type: String
-                        value: PLAN_PAYLOAD
-              - step:
-                  type: Policy
-                  name: Sentinel-to-OPA Governance Gate
-                  identifier: opa_policy_gate
-                  timeout: 2m
-                  spec:
-                    policySets:
-                      - tofu_migration_governance
-                    type: Custom
-                    policySpec:
-                      payload: <+execution.steps.summarize_plan.output.outputVariables.planPayload>
-              - step:
                   type: IACMTerraformPlugin
                   name: Apply
                   identifier: apply
                   timeout: 5m
                   spec:
                     command: apply
+              # Refresh state right after apply. Some AWS attributes (an S3 bucket's
+              # versioning and encryption, an IAM role's attached policies) are set by
+              # separate resources later in the same apply, so the bucket and role
+              # objects in state are stale until the next refresh. Without this, the
+              # next drift scan reports them as drift. A refresh-only apply writes state
+              # only and never changes infrastructure, so it doesn't bypass the approval.
+              - step:
+                  type: IACMTerraformPlugin
+                  name: Refresh State
+                  identifier: refresh_state
+                  timeout: 5m
+                  spec:
+                    command: apply-refresh-only

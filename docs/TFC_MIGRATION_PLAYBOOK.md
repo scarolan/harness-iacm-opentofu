@@ -14,8 +14,9 @@ Engineering reference guide for platform and SRE teams migrating from **HCP Terr
 | **TFC Variable Set** | **IaCM Variable Set** | Scoped at Account, Org, or Project level; supports plaintext variables and external secret references (HashiCorp Vault, AWS Secrets Manager, etc.). |
 | **TFC Private Registry** | **IaCM Module Registry** | Publishes internal Git-backed OpenTofu/Terraform modules by semantic version tag (`v1.0.0`). |
 | **TFC Agents** | **Harness Delegate** | Runs inside your VPC / Kubernetes cluster (`KubernetesDirect`) with full control over container image, CA certs, IAM role (IRSA), and private network routing. |
-| **Sentinel Policy Sets** | **Harness Policy Management (OPA)** | Open-standard Rego policies evaluated on Workspace Save (design-time), Plan JSON (pre-apply), and Pipeline Save/Run. |
-| **State Access Control** | **`iac_workspace_accessstate`** | Distinct permission from `Plan` / `Apply` so engineers can execute pipelines without downloading raw `.tfstate`. |
+| **Sentinel Policy Sets** | **Harness Policy Management (OPA)** | Open-standard Rego policies in policy sets attached to an entity and event: Workspace On Save (design-time), Terraform Plan After Terraform Plan (pre-apply), Terraform State, and Pipeline Save/Run. Entity-attached sets are evaluated by the platform, so a pipeline can't skip them (like TFC mandatory policy sets). |
+| **State Access Control** | **`iac_workspace_accessstate`** | Running plans and applies is Pipeline Execute; downloading raw `.tfstate` is this separate permission, so engineers can run pipelines without state access. |
+| **Run approval ("Confirm & Apply")** | **IaCM Approval step** + **`iac_workspace_approve`** | Put plan, approval, and apply in one IaCM stage so Apply uses the approved plan file. Approving is its own permission, so approvers can be a different group from the people who run pipelines. |
 
 ---
 
@@ -39,7 +40,7 @@ Engineering reference guide for platform and SRE teams migrating from **HCP Terr
 4. **Validate:** Trigger an OpenTofu **Plan** in Harness IaCM and verify **`0 to add, 0 to change, 0 to destroy`**.
 
 ### Option B: Migrate to Customer AWS S3 + KMS Client-Side Encryption (OpenTofu 1.8+)
-OpenTofu supports **variables inside `backend` blocks**, **native S3 lockfiles (`use_lockfile = true`)**, and **client-side AES-GCM KMS state & plan encryption**:
+OpenTofu supports **variables inside `backend` blocks** and **client-side AES-GCM KMS state & plan encryption**, neither of which Terraform offers, plus **native S3 lockfiles (`use_lockfile = true`)** (also in Terraform 1.10+) so no DynamoDB lock table is needed:
 
 ```hcl
 terraform {
@@ -59,8 +60,9 @@ terraform {
     method "aes_gcm" "default" {
       keys = key_provider.aws_kms.cmk
     }
-    # Read-only fallback: all state writes to S3 use AES-GCM KMS encryption, while allowing
-    # seamless TFC migration and Harness IaCM post-apply `tofu state pull` -> `tofu show` UI sync.
+    # Read-only fallback: every write uses AES-GCM KMS encryption; the fallback only lets OpenTofu
+    # READ plaintext state. Needed to migrate an unencrypted TFC state file in, and kept because
+    # Harness IaCM's post-apply sync runs `tofu show -json` on the state `tofu state pull` decrypted.
     method "unencrypted" "read_fallback" {}
     state {
       method = method.aes_gcm.default
@@ -96,8 +98,9 @@ Instead, keep **one state file per workspace** and share upstream outputs read-o
 
 ## 4. OpenTofu Provider & Module Compatibility
 
-- **Zero HCL Changes for Providers:** OpenTofu's default registry (`registry.opentofu.org`) resolves existing provider namespaces (`hashicorp/aws`, `hashicorp/vault`, `hashicorp/archive`, `newrelic/newrelic`, `sumologic/sumologic`, `datadog/datadog`, etc.) with no `.tf` modifications.
-- **State Compatibility:** Terraform `1.5.x`–`1.9.x` state v4 files are drop-in compatible with OpenTofu `1.8+`. When enabling OpenTofu client-side `encryption {}` on an existing unencrypted state file, include a temporary `fallback {}` block for the first apply, then set `enforced = true`.
+- **Zero HCL Changes for Providers:** OpenTofu keeps existing provider addresses (`hashicorp/aws`, `hashicorp/vault`, `hashicorp/archive`, `newrelic/newrelic`, `datadog/datadog`, etc.) with no `.tf` modifications.
+- **Control Where Providers Come From:** By default OpenTofu downloads providers from `registry.opentofu.org`. For a locked-down supply chain, pin exact versions in `required_providers`, serve them from a provider mirror baked into a hardened IaCM plugin image (CLI config with a `filesystem_mirror` and no `direct {}`), and pin the OpenTofu version with a Workspace On Save policy. Plan-time policies can't enforce this, because they run after `init` has downloaded providers.
+- **State Compatibility:** Terraform `1.5.x`–`1.9.x` state v4 files are drop-in compatible with OpenTofu `1.8+`. When enabling OpenTofu client-side `encryption {}` on an existing unencrypted state file, include an `unencrypted` `fallback {}` so the first run can read the plaintext state; every write after that is encrypted. Outside Harness you would then remove the fallback and set `enforced = true`. On Harness IaCM, keep the read fallback: the post-apply resource sync reads the decrypted output of `tofu state pull`.
 - **Multi-Platform Provider Lockfiles:** Generate `.terraform.lock.hcl` across developer and runner architectures:
   ```bash
   tofu providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
@@ -112,7 +115,7 @@ Instead, keep **one state file per workspace** and share upstream outputs read-o
 
 ## 5. Sentinel → OPA (Rego) Translation Cheat Sheet
 
-Both TFC Sentinel (`tfplan/v2`) and Harness OPA inspect the standard JSON plan output (`resource_changes[]`).
+Both TFC Sentinel (`tfplan/v2`) and Harness OPA inspect the standard JSON plan output (`resource_changes[]`). In a Harness **Terraform Plan** policy set, `input` is the full plan JSON, so `input.resource_changes` works as-is.
 
 | Concept | TFC Sentinel (`tfplan/v2`) | Harness OPA (`Rego`) |
 |---|---|---|
@@ -120,10 +123,12 @@ Both TFC Sentinel (`tfplan/v2`) and Harness OPA inspect the standard JSON plan o
 | Iterate resources | `filter tfplan.resource_changes as _, rc { ... }` | `resource := input.resource_changes[_]` |
 | Post-change attributes | `rc.change.after.<attr>` | `resource.change.after.<attr>` |
 | Set membership | `val in ["PAY_PER_REQUEST"]` | `import future.keywords.in` + `val in {"PAY_PER_REQUEST"}` |
-| Developer feedback | Boolean `false` unless `print()` added | Formatted `msg := sprintf("⛔ BLOCKED: ...", [...])` shown directly on the step |
+| Developer feedback | Boolean `false` unless `print()` added | Formatted `msg := sprintf("⛔ BLOCKED: ...", [...])` shown in the plan's policy evaluation |
 
 Working side-by-side examples in [`policies/sentinel-originals/`](../policies/sentinel-originals/) and [`policies/`](../policies/):
 - `restrict-cost-and-sizing.sentinel` → `restrict-cost-and-sizing.rego`
 - `require-kms-encryption.sentinel` → `require-encryption.rego`
 - `require-mandatory-tags.sentinel` → `require-tags.rego`
 - `workspace-opentofu-only.rego` (Design-Time governance on Workspace Save)
+
+`scripts/setup.sh` loads the three plan policies into the **Terraform Plan / After Terraform Plan** set `tofu_plan_governance`, and the workspace policy into the **Workspace / On Save** set `tofu_workspace_governance`. Policy set API values: `type: terraformPlan`, `action: afterTerraformPlan`; `type: workspace`, `action: onsave`.

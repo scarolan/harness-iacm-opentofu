@@ -7,9 +7,17 @@ pipeline:
     provisioner: opentofu
     demo: tfc-migration
   stages:
+    # Plan, approval and apply run in ONE stage on purpose: the Apply step applies the
+    # saved plan file that the approver reviewed. With apply in a separate stage, IaCM
+    # generates a new plan there, so what gets applied is not what was approved.
+    #
+    # OPA governance is not a step here. The project's Terraform Plan policy set
+    # (tofu_plan_governance, created by scripts/setup.sh) is evaluated automatically after
+    # every IaCM plan, in every pipeline, so a pipeline cannot skip it. A deny fails the
+    # Plan step before the approval is ever requested.
     - stage:
-        name: OpenTofu Plan and Policy Gate
-        identifier: opentofu_plan
+        name: OpenTofu Plan Approve and Apply
+        identifier: opentofu_provision
         type: IACM
         spec:
 __RUNTIME_SPEC__
@@ -30,154 +38,15 @@ __RUNTIME_SPEC__
                   timeout: 10m
                   spec:
                     command: plan
+              # The IaCM approval waits on the step (the pipeline stays Running) until someone
+              # approves the plan in the UI or through the IaCM approvals API.
               - step:
-                  type: Run
-                  name: Summarize Plan for Policy and Approval
-                  identifier: summarize_plan
-                  timeout: 1m
-                  spec:
-__RUN_IMAGE_SPEC__
-                    shell: Sh
-                    command: |
-                      PLAN_FILE=""
-                      for candidate in /harness/terraform/plan.json /harness/plan.json plan.json; do
-                        if [ -f "$candidate" ]; then PLAN_FILE="$candidate"; break; fi
-                      done
-                      if [ -z "$PLAN_FILE" ]; then
-                        PLAN_FILE=$(find /harness -name "plan.json" 2>/dev/null | head -1)
-                      fi
-                      echo "Using plan file: ${PLAN_FILE}"
-
-                      python3 - "$PLAN_FILE" <<'PY' > /tmp/summary.env
-                      import json, shlex, sys
-
-                      with open(sys.argv[1]) as f:
-                          plan = json.load(f)
-
-                      changes = plan.get("resource_changes", [])
-                      adds = sum(1 for r in changes if "create" in r.get("change", {}).get("actions", []))
-                      updates = sum(1 for r in changes if "update" in r.get("change", {}).get("actions", []))
-                      destroys = sum(1 for r in changes if "delete" in r.get("change", {}).get("actions", []))
-
-                      compact = []
-                      billing_mode = "PAY_PER_REQUEST"
-                      encrypted_status = "verified"
-
-                      for r in changes:
-                          actions = r.get("change", {}).get("actions", [])
-                          after = r.get("change", {}).get("after") or {}
-                          if r.get("type") == "aws_dynamodb_table" and "delete" not in actions:
-                              billing_mode = after.get("billing_mode", "unknown")
-                              sse = after.get("server_side_encryption") or []
-                              if not any(s.get("enabled") for s in sse):
-                                  encrypted_status = "UNENCRYPTED"
-                          compact.append({
-                              "address": r.get("address"),
-                              "type": r.get("type"),
-                              "mode": r.get("mode"),
-                              "change": {
-                                  "actions": actions,
-                                  "after": {
-                                      "billing_mode": after.get("billing_mode"),
-                                      "read_capacity": after.get("read_capacity"),
-                                      "write_capacity": after.get("write_capacity"),
-                                      "memory_size": after.get("memory_size"),
-                                      "instance_type": after.get("instance_type"),
-                                      "encrypted": after.get("encrypted"),
-                                      "kms_key_id": after.get("kms_key_id"),
-                                      "server_side_encryption": after.get("server_side_encryption"),
-                                      "tags": after.get("tags") or {},
-                                      "tags_all": after.get("tags_all") or {},
-                                  },
-                              },
-                          })
-
-                      payload = json.dumps({"resource_changes": compact}, separators=(",", ":"))
-                      summary = f"+{adds} ~{updates} -{destroys}"
-
-                      for k, v in [
-                          ("PLAN_PAYLOAD", payload),
-                          ("BILLING_MODE", billing_mode),
-                          ("ENCRYPTED_STATUS", encrypted_status),
-                          ("PLAN_SUMMARY", summary),
-                          ("ADDS", str(adds)),
-                          ("CHANGES", str(updates)),
-                          ("DESTROYS", str(destroys)),
-                      ]:
-                          print(f"{k}={shlex.quote(v)}")
-                      PY
-                      . /tmp/summary.env
-                      export PLAN_PAYLOAD BILLING_MODE ENCRYPTED_STATUS PLAN_SUMMARY ADDS CHANGES DESTROYS
-                      echo "OpenTofu Plan: ${PLAN_SUMMARY} | DynamoDB Mode: ${BILLING_MODE} | KMS: ${ENCRYPTED_STATUS}"
-                    outputVariables:
-                      - name: planPayload
-                        type: String
-                        value: PLAN_PAYLOAD
-                      - name: billingMode
-                        type: String
-                        value: BILLING_MODE
-                      - name: encryptedStatus
-                        type: String
-                        value: ENCRYPTED_STATUS
-                      - name: planSummary
-                        type: String
-                        value: PLAN_SUMMARY
-                      - name: adds
-                        type: String
-                        value: ADDS
-                      - name: changes
-                        type: String
-                        value: CHANGES
-                      - name: destroys
-                        type: String
-                        value: DESTROYS
-              - step:
-                  type: Policy
-                  name: Sentinel-to-OPA Governance Gate
-                  identifier: opa_policy_gate
-                  timeout: 2m
-                  spec:
-                    policySets:
-                      - tofu_migration_governance
-                    type: Custom
-                    policySpec:
-                      payload: <+execution.steps.summarize_plan.output.outputVariables.planPayload>
-    - stage:
-        name: Approval
-        identifier: approval
-        type: Approval
-        spec:
-          execution:
-            steps:
-              - step:
-                  type: HarnessApproval
-                  name: Approve OpenTofu Change
-                  identifier: approve_provision
+                  type: IACMApproval
+                  name: Approve OpenTofu Plan
+                  identifier: approve_plan
                   timeout: 1d
                   spec:
-                    approvalMessage: "🏗️ OPENTOFU SERVERLESS INFRASTRUCTURE CHANGE REQUIRES APPROVAL\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📋 Pipeline:     OpenTofu - Provision Infrastructure\n📦 Workspace:    <+pipeline.stages.opentofu_plan.spec.workspace>\n👤 Triggered by: <+pipeline.triggeredBy.email>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n📊 PLAN SUMMARY\n\n   ⚡ Billing mode:   <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.billingMode>\n   🔐 KMS encryption: <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.encryptedStatus>\n   ➕ To add:         <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.adds>\n   ✏️  To change:      <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.changes>\n   🗑️  To destroy:     <+pipeline.stages.opentofu_plan.spec.execution.steps.summarize_plan.output.outputVariables.destroys>\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n✅ OpenTofu plan & Infracost estimate complete\n✅ OPA policies passed (Serverless Cost, KMS Encryption, Tags)\n🔑 Secrets resolved via External Secrets Manager\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n👉 Approve → OpenTofu applies changes to AWS\n🚫 Reject  → No changes made, pipeline stops"
-                    approvers:
-                      userGroups:
-                        - _project_all_users
-                      minimumCount: 1
-                      disallowPipelineExecutor: false
-                    includePipelineExecutionHistory: true
-    - stage:
-        name: OpenTofu Apply
-        identifier: opentofu_apply
-        type: IACM
-        spec:
-__RUNTIME_SPEC__
-          workspace: <+pipeline.stages.opentofu_plan.spec.workspace>
-          execution:
-            steps:
-              - step:
-                  type: IACMTerraformPlugin
-                  name: Init
-                  identifier: init_apply
-                  timeout: 5m
-                  spec:
-                    command: init
+                    autoApprove: false
               - step:
                   type: IACMTerraformPlugin
                   name: Apply
@@ -185,19 +54,16 @@ __RUNTIME_SPEC__
                   timeout: 10m
                   spec:
                     command: apply
-              # Refresh state once after create so S3 encryption/versioning and IAM policy
-              # attachment sub-resources are recorded cleanly before the first drift scan.
+              # Refresh state right after apply. Some AWS attributes (an S3 bucket's
+              # versioning and encryption, an IAM role's attached policies) are set by
+              # separate resources later in the same apply, so the bucket and role
+              # objects in state are stale until the next refresh. Without this, the
+              # next drift scan reports them as drift. A refresh-only apply writes state
+              # only and never changes infrastructure, so it doesn't bypass the approval.
               - step:
                   type: IACMTerraformPlugin
-                  name: Plan Refreshed State
-                  identifier: plan_refreshed_state
+                  name: Refresh State
+                  identifier: refresh_state
                   timeout: 5m
                   spec:
-                    command: plan
-              - step:
-                  type: IACMTerraformPlugin
-                  name: Save Refreshed State
-                  identifier: save_refreshed_state
-                  timeout: 5m
-                  spec:
-                    command: apply
+                    command: apply-refresh-only

@@ -2,35 +2,43 @@
 
 ## Audience & Mindset
 
-This demo is designed for **SREs and Infrastructure Engineers who use Terraform Cloud (HCP Terraform) every day, are brand new to Harness, and have been tasked with migrating quickly**.
+This demo is designed for **SREs and Infrastructure Engineers who use Terraform Cloud (HCP Terraform) every day and have been tasked with migrating quickly**. Some are new to Harness; others may already run IaCM for another cloud and want to see the AWS path.
 
-They are focused on five practical engineering questions:
+They are focused on six practical engineering questions:
 1. *"Do we have to rewrite our `.tf` files, modules, or provider blocks (`hashicorp/aws`, observability providers, etc.) for OpenTofu?"* (**No.**)
 2. *"How do we pull existing `.tfstate` files out of TFC and into Harness without disrupting live AWS workloads—and how is state encrypted?"*
 3. *"How do we connect to a **private HashiCorp Vault** (inside a VPC) or **AWS Secrets Manager** and replace TFC Variable Sets?"*
 4. *"How do TFC Organizations, Projects, Workspaces, Agents, Private Module Registry, and Sentinel policies map to Harness?"*
-5. *"How does infrastructure provisioning hand off cleanly to serverless / batch deployment pipelines?"*
+5. *"Can a team bypass our guardrails, and does the approver approve exactly what gets applied?"*
+6. *"How does infrastructure provisioning hand off cleanly to serverless / batch deployment pipelines?"*
 
-> **Presenter Rule:** Lead with **reassurance**, not disruption. Every TFC concept has a direct 1:1 counterpart in Harness IaCM—and OpenTofu adds native client-side KMS state encryption and dynamic backend variables that Terraform does not offer.
+> **Presenter Rule:** Lead with **reassurance**, not disruption. Every TFC concept has a direct counterpart in Harness IaCM—and OpenTofu adds native client-side KMS state encryption and variables inside backend blocks, which Terraform does not offer.
+
+> **Supply-chain caution:** If the audience is worried about *which* OpenTofu and provider versions their runners can download (e.g. after a vendor security incident), do **not** pitch "providers resolve automatically from the public registry" as a feature, and do **not** pitch plan-time OPA as the control for it (plan policies run after `init` has already downloaded providers). The controls for that are a Workspace **On Save** policy that pins the OpenTofu version (this demo's `tofu_workspace_governance` shows the pattern) and a hardened IaCM plugin image with a provider mirror and no direct installs, rolled out centrally. Pair this demo with that one.
 
 ---
 
 ## Before You Start (2-Minute Prep)
 
-1. Confirm your Kubernetes delegate cluster is running and both pods are `Running` in your delegate namespace (default `harness-ci`):
-   ```bash
-   kubectl -n harness-ci get pods,svc
-   ```
-   *(Notice `service/vault-private` is `ClusterIP` with `EXTERNAL-IP: <none>`—you will show this live in Act 2!)*
+1. Check what `setup.sh` set up. It prints `runtime: k8s` or `runtime: cloud` at the end, and step 3 prints whether `vault_observability_key` points at `vault_private_k8s` or AWS Secrets Manager:
+   - **Cluster up (Private Vault):** Confirm your delegate and Vault pods are `Running`:
+     ```bash
+     kubectl -n harness-ci get pods,svc
+     ```
+     *(Notice `service/vault-private` is `ClusterIP` with `EXTERNAL-IP: <none>`—you will show this live in Act 2.)* Private Vault needs `runtime: k8s`: runs execute on a runner inside the cluster, where the Vault secret resolves. A Harness Cloud runner can't resolve a Delegate-only secret (it gets an unresolved placeholder), so with `runtime: cloud` `setup.sh` backs the secret with AWS Secrets Manager instead.
+   - **Turn off any TLS-inspecting proxy (corporate SSL inspection) before the demo.** A laptop k8s runner downloads OpenTofu at Init, and behind the proxy that fails with `x509: certificate signed by unknown authority`. `setup.sh` warns when it detects this (see `docs/SETUP.md`).
+   - **Cluster down:** No Vault pod is deployed; `observability_api_key` is backed by AWS Secrets Manager instead. Skip the `kubectl` part of Act 2 and talk to the Delegate architecture instead.
 2. Run `./scripts/preflight.sh` — checks `tofu`, `aws`, `kubectl`, the dedicated project (`iacm_opentofu`), workspaces (`tofu_aws_app`, `tofu_encrypted_state`), Variable Set (`platform_shared_secrets`), and secret manager connectors.
 3. Open Harness UI → your Organization → Project **`IaCM OpenTofu Demo` (`iacm_opentofu`)** → **Infrastructure as Code Management**.
 4. Confirm in **`tofu_aws_app`** (`OpenTofu - Serverless Core Stack (Harness State)`):
    - Latest provision succeeded (KMS + encrypted S3 + DynamoDB `PAY_PER_REQUEST` + Lambda ingestor, ~$1/mo baseline)
-   - Pre-seeded **failed** run exists (`PROVISIONED` 500 RCU / 500 WCU + unencrypted DynamoDB blocked by `TFC Sentinel-to-OPA Governance`)
+   - Pre-seeded **failed** run exists (`PROVISIONED` 500 RCU / 500 WCU + DynamoDB SSE disabled + `CostCenter=UNTAGGED`, denied by the native policy set `tofu_plan_governance`)
    - **State** tab shows multiple versions (from `migrate-tfc-state.sh --demo`)
    - **Drift** badge is active on `aws_lambda_function.ingestor`
+   - `release_label` is `2026.12.1` (Act 4 changes it; set it back after each demo)
 5. Confirm in **`tofu_encrypted_state`** (`OpenTofu - Serverless Dispatcher (S3 + KMS State)`):
    - Provision succeeded (`aws_lambda_function.dispatcher` deployed with BYO S3 + AWS KMS client-side `encryption {}`).
+6. **Approve one run in the UI.** Approvals made through the API (`seed-history.sh --auto-approve`) record no approver, so those runs show a blank "approved by". Run **`tofu_provision`** on **`tofu_encrypted_state`** and click **Approve** yourself; Act 3 shows that run. The plan shows no changes, and the approval still waits for you. Use `tofu_encrypted_state`, not `tofu_aws_app`: applying `tofu_aws_app` would revert the seeded drift.
 
 ---
 
@@ -38,13 +46,13 @@ They are focused on five practical engineering questions:
 
 Start on **IaCM → Workspaces** inside project `iacm_opentofu`.
 
-> *"Many of you are looking at Harness for the first time while working against a tight TFC migration deadline. Before we click into a run, here is the 60-second mental map—because almost everything you use in TFC maps 1-to-1."*
+> *"Before we click into a run, here is the 60-second mental map—because almost everything you use in TFC has a direct counterpart."*
 
 Walk the top breadcrumb (`Account` → `Organization` → `Project: IaCM OpenTofu Demo` → `Workspaces`):
 - **TFC Organization** → **Harness Organization** (isolated admin & RBAC boundary per business unit).
 - **TFC Project** → **Harness Project** (`iacm_opentofu` — groups related workspaces, pipelines, and connectors).
 - **TFC Workspace** → **Harness IaCM Workspace** — exact same rule: **one workspace = one isolated OpenTofu state file**.
-- **Granular RBAC:** Point out that SREs can be granted `Workspace View`, `Plan`, and `Apply` *without* granting raw `Access State` (`iac_workspace_accessstate`).
+- **Granular RBAC (separation of duties):** Running plans and applies is **Pipeline Execute**. **Approving** a plan is a separate workspace permission (`iac_workspace_approve`), and downloading raw state is another (`iac_workspace_accessstate`). So engineers can run the governed pipelines while a different group approves, and nobody needs raw `.tfstate` access.
 
 ---
 
@@ -52,22 +60,24 @@ Walk the top breadcrumb (`Account` → `Organization` → `Project: IaCM OpenTof
 
 ### 1. Zero-Rewrite OpenTofu Compatibility
 Click into **`OpenTofu - Serverless Core Stack (Harness State)` (`tofu_aws_app`)** → **Configuration**.
-- Point to **Provisioner: `OpenTofu 1.13.11`**.
+- Point to **Provisioner: `OpenTofu 1.13.11`** — pinned on the workspace, and enforced by the Workspace On Save policy (Act 3).
 - Show `terraform/app-stack/versions.tf`:
-  > *"Look at `required_providers`: it still says `source = \"hashicorp/aws\"`. Your `.tf` files stay `.tf`. Your AWS, Vault, and observability provider blocks don't change—OpenTofu resolves them automatically from `registry.opentofu.org`. Existing Terraform 1.5+ state files migrate straight in without recreating a single resource."*
+  > *"Look at `required_providers`: it still says `source = \"hashicorp/aws\"`, pinned to an exact version. Your `.tf` files stay `.tf`, and your provider blocks don't change. Existing Terraform 1.5+ state files migrate straight in without recreating a single resource. Where those provider binaries come from is a platform decision you make once—for example, a runner image with an approved provider mirror—not something each repo decides."*
 
 ### 2. Pulling State from TFC & Zero-Diff Import
 Click the **State** tab on `tofu_aws_app`.
 - Show the version history and click **Compare / Diff** between state revisions:
-  > *"Migrating state out of TFC is two commands: `terraform state pull > terraform.tfstate`, followed by a single `POST` to this workspace's `/terraform-backend` endpoint (`scripts/migrate-tfc-state.sh`)—or `tofu init -migrate-state` using the snippet on the **CLI Integration** tab. Then you run an OpenTofu plan and verify **`0 to add, 0 to change, 0 to destroy`** before cutting over."*
+  > *"Migrating state out of TFC is two commands: `terraform state pull > terraform.tfstate`, followed by a single `POST` to this workspace's `/terraform-backend` endpoint (`scripts/migrate-tfc-state.sh <ws> terraform.tfstate`)—or `tofu init -migrate-state` using the snippet on the **CLI Integration** tab. Then you run an OpenTofu plan and verify **`0 to add, 0 to change, 0 to destroy`** before cutting over."*
+- *Presenter note:* the seeded state version comes from `migrate-tfc-state.sh --demo`, which re-uploads the workspace's current state labeled as Terraform `1.5.7` to simulate an import. Say "this is what an imported version looks like", not "we just migrated this from TFC".
 
 ### 3. Encrypted State — Two Enterprise Patterns
 Contrast the two workspaces side by side:
 1. **Path A — Harness-Managed Encrypted State (`tofu_aws_app`):**
-   > *"Fastest TFC off-ramp: delete your `cloud {}` block, commit no `backend` block at all, and import state. Harness encrypts state at rest with **AES-256** and in transit over **TLS 1.3**, handles state locking automatically, and gives you version history and rollback right in the UI."*
+   > *"Fastest TFC off-ramp: delete your `cloud {}` block, commit no `backend` block at all, and import state. Harness stores the state encrypted at rest, serves it over TLS, handles state locking automatically, and gives you version history right in the UI."*
 2. **Path B — Customer AWS S3 + KMS Client-Side Encryption (`tofu_encrypted_state`):**
    Open **`OpenTofu - Serverless Dispatcher (S3 + KMS State)`** and show `terraform/encrypted-s3-state/versions.tf`:
-   > *"If security wants state inside your own AWS account encrypted with your own KMS key, OpenTofu gives you two capabilities Terraform never had. First, look at `backend \"s3\"`: OpenTofu lets us pass `var.state_bucket` and `use_lockfile = true`—variables right inside the backend block, and native S3 lockfiles with no DynamoDB lock table. Second, look at `encryption {}`: OpenTofu encrypts both the **state** and the **plan** client-side using AES-GCM with your AWS KMS key *before* a single byte leaves your runner. Even an S3 admin reading the raw object only sees ciphertext—yet Harness still renders your **Resources** tab, cost estimates, and drift."*
+   > *"If security wants state inside your own AWS account encrypted with your own KMS key, OpenTofu gives you two things Terraform doesn't. First, look at `backend \"s3\"`: `bucket = var.state_bucket`—variables right inside the backend block. Second, look at `encryption {}`: OpenTofu encrypts the **state** and the **plan** client-side with AES-GCM and your AWS KMS key *before* a single byte leaves your runner. An S3 admin reading the raw object only sees ciphertext—yet Harness still renders your **Resources** tab, cost estimates, and drift. Locking uses a native S3 lockfile (`use_lockfile = true`), so there's no DynamoDB lock table to run."*
+   - *If asked about the `unencrypted` fallback:* every write is encrypted; the fallback only lets OpenTofu **read** plaintext state. It exists so an unencrypted TFC state file can be migrated in, and because Harness's post-apply sync reads the state after `tofu state pull` has decrypted it. Be straightforward that this is a deliberate trade-off.
 
 ### 4. Cross-Workspace State Sharing (Without Single-State Lock Collisions)
 Point to `data "aws_ssm_parameter" "foundation"` and `data "terraform_remote_state" "foundation"` in `terraform/encrypted-s3-state/main.tf`:
@@ -78,56 +88,71 @@ Point to `data "aws_ssm_parameter" "foundation"` and `data "terraform_remote_sta
 ## Act 2: Private Vault, AWS Secrets Manager, Runners & Scale (6 Min)
 
 ### 1. Runners = Harness Delegate Inside Your Private Network
-Show your terminal briefly:
+*(Cluster up)* Show your terminal briefly:
 ```bash
 kubectl -n harness-ci get pods,svc
 ```
 Point to your Kubernetes delegate and `service/vault-private` (`TYPE: ClusterIP`, `EXTERNAL-IP: <none>`):
-> *"In TFC you ran TFC Agents for private network access. In Harness, that's the **Harness Delegate** running in your VPC. You control the runner image, custom CA certs, CPU/memory, and IAM role. Notice `vault-private` right beside it: it's `ClusterIP` only—zero public IP, unreachable from the internet or Harness SaaS. Only the Delegate inside the cluster can reach it."*
+> *"In TFC you ran TFC Agents for private network access. In Harness, that's the **Harness Delegate** running in your VPC. Notice `vault-private` right beside it: it's `ClusterIP` only—zero public IP, unreachable from the internet or Harness SaaS. Only the Delegate inside the cluster can reach it. The pipeline runs themselves execute on a Kubernetes runner in this cluster, so the Vault secret never leaves your network, and you control the image, CA certs, CPU/memory, and IAM role. Workloads that only need public endpoints can run on Harness Cloud runners instead."*
 
 ### 2. Replacing TFC Variable Sets with Private Vault + AWS Secrets Manager
 Open **IaCM Settings → Variable Sets → `Platform Shared Secrets & Tags` (`platform_shared_secrets`)**:
 - Point out the variables and secret references:
   - `cost_center = CC-1042` & `observability_endpoint` (shared organization config)
-  - `observability_api_key` → **`vault_private_k8s`** (fetched at runtime from Private Vault `secret/platform/observability#api_key` via the Delegate!)
-  - `partner_webhook_secret` → **`aws_secrets_manager`** (fetched passwordlessly via **AWS OIDC** `sts:AssumeRoleWithWebIdentity` from AWS Secrets Manager—zero static AWS keys!)
-> *"Define shared credentials once in an **IaCM Variable Set** at Org or Project scope, back them with **Private Vault** or **AWS Secrets Manager**, and attach the set to hundreds of workspaces. Harness never stores the secret plaintext—the Delegate resolves it at runtime and masks it everywhere in logs."*
+  - `observability_api_key` → **`vault_private_k8s`** on the k8s runtime with the cluster up (fetched at runtime from Private Vault `secret/platform/observability#api_key` inside the cluster, on the k8s runtime), otherwise AWS Secrets Manager
+  - `partner_webhook_secret` → **`aws_secrets_manager`** (fetched via **AWS OIDC** `sts:AssumeRoleWithWebIdentity`—zero static AWS keys)
+> *"Define shared credentials once in an **IaCM Variable Set** at Org or Project scope, back them with **Private Vault** or **AWS Secrets Manager**, and attach the set to hundreds of workspaces. Harness doesn't store the secret value—it's resolved at runtime and masked in logs."*
 
-### 3. Enterprise Modules & Workspace Templates
+### 3. Enterprise Modules & Consistent Workspaces
 - Point to `module "core_service"` (`modules/encrypted-service`) and **IaCM → Module Registry**:
-  > *"Internal wrapper modules register in Harness's **Private Module Registry** straight from Git tags (`v1.0.0`, `v1.1.0`), right alongside public modules from `registry.opentofu.org`."*
-- Point to `.harness/templates/aws-opentofu-workspace.yaml`:
-  > *"Instead of configuring migrated TFC workspaces by hand, platform teams publish one **Workspace Template** locking the OpenTofu version, AWS OIDC connector, shared Variable Set, and default governed pipelines."*
+  > *"Internal wrapper modules register in Harness's **Private Module Registry** from Git tags (`v1.0.0`, `v1.1.0`), so teams consume approved, versioned modules instead of pulling them from the internet."*
+  - *Presenter note:* `setup.sh` does not register the module. Register `modules/encrypted-service` from this repo before the demo if you want to show it in the registry, and copy the module's `source` string from its registry page (the format is account-specific).
+- **Workspace defaults at scale:** IaCM **Workspace Templates** give migrated workspaces the same starting configuration (provisioner and version, connector, variables). A template is a starting point; the thing that *enforces* the OpenTofu version is the Workspace On Save policy in Act 3.
 
 ---
 
-## Act 3: Sentinel → OPA, Cost Visibility & Drift Detection (4 Min)
+## Act 3: Sentinel → OPA, Cost Visibility & Drift Detection (5 Min)
 
 ### 1. Side-by-Side Sentinel to OPA Translation
 Show `policies/sentinel-originals/require-kms-encryption.sentinel` next to `policies/require-encryption.rego` (and `docs/TFC_MIGRATION_PLAYBOOK.md`):
 > *"Sentinel is proprietary; Harness uses **Open Policy Agent (OPA)**, the CNCF standard. Both evaluate the same `resource_changes` JSON from `tofu show -json`, so translating a Sentinel rule to Rego is typically 15 lines of code."*
 
-### 2. The Blocked Execution + Infracost
-Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provision` run:
-- Show the **Plan** step succeeded and **Infracost** flagged switching DynamoDB from `PAY_PER_REQUEST` (`$1/mo` stack total) to `PROVISIONED` 500 RCU / 500 WCU (**`+$306/mo (+30,587%)`**).
-- Click the failed **`Sentinel-to-OPA Governance Gate`** step and read the deny messages:
-  - `⛔ BLOCKED [Cost & Sizing]: DynamoDB table aws_dynamodb_table.events uses 'PROVISIONED' billing mode (500 RCU / 500 WCU). Non-prod tables must use 'PAY_PER_REQUEST'.`
-  - `⛔ BLOCKED [Encryption]: DynamoDB table aws_dynamodb_table.events must enable customer-managed KMS server_side_encryption.`
-> *"Caught in under 45 seconds before `apply`, before an approver is paged, and before a dollar is spent. Plus, Harness can evaluate OPA **on Workspace Save**—catching misconfigured workspaces before a runner even starts."*
+### 2. Guardrails No Pipeline Can Skip
+Open **Project Settings → Policies → Policy Sets**:
+- **`tofu_plan_governance`** — entity **Terraform Plan**, event **After Terraform Plan**: cost & sizing, encryption, mandatory tags.
+- **`tofu_workspace_governance`** — entity **Workspace**, event **On Save**: workspaces must use OpenTofu.
+> *"These aren't steps in a pipeline. Harness evaluates them on every plan and every workspace save in this project, whichever pipeline runs, so a team can't bypass governance by copying a pipeline and deleting a step. Like TFC's mandatory policy sets."*
 
-### 3. Approval Audit Trail & Out-of-Band Drift
-- Click a **Succeeded** `tofu_provision` run → show the **Approval** stage (`who approved`, `when`, `plan summary`, `KMS verified`).
+### 3. The Blocked Execution
+Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provision` run:
+- Show that the run stopped at the **Plan** step (`OPA policy evaluation failed`), and that the approval and apply were skipped: nobody was paged to approve a plan that couldn't pass.
+- Read the deny messages from the Plan step log (or **Project Settings → Policies → Evaluations**, the `terraformPlan` / `afterTerraformPlan` evaluation marked error):
+  - `⛔ BLOCKED [Cost & Sizing]: DynamoDB table aws_dynamodb_table.events uses 'PROVISIONED' billing mode (500 RCU / 500 WCU). Non-prod tables must use 'PAY_PER_REQUEST'.`
+  - `⛔ BLOCKED [Encryption]: DynamoDB table aws_dynamodb_table.events must enable KMS server_side_encryption.`
+  - `⛔ BLOCKED [Tagging]: ... CostCenter 'UNTAGGED' must match format 'CC-XXXX'` (one per tagged resource)
+> *"Caught right after the plan—before an approver is paged and before a dollar is spent."*
+- *Cost note:* a denied plan stops before Infracost runs, so this run has **no cost estimate**. Don't promise one. Show Infracost on a **Succeeded** run's Plan step instead (the stack is about `$1/mo`). For the dollar figure, Infracost prices this blocked change (DynamoDB `PROVISIONED` 500 RCU / 500 WCU) at about **+$306/mo**: *"That's the bill the policy just prevented."*
+- *Accuracy note:* DynamoDB is always encrypted at rest. The violation is that the table isn't using a KMS key (SSE disabled means it falls back to an AWS-owned key), not that it's "unencrypted".
+- **Live Workspace On Save demo (optional, 20 seconds):** in `tofu_aws_app` → **Configuration**, change the provisioner to Terraform and click Save. The save is denied with `Workspace 'tofu_aws_app' uses provisioner 'terraform'. New workspaces must use 'opentofu'.` Discard the change.
+
+### 4. Approve Exactly What Gets Applied & Out-of-Band Drift
+- Open **`tofu_encrypted_state`** → the **Succeeded** `tofu_provision` run you approved in the UI (prep step 6) → open the **Approve OpenTofu Plan** step: who approved, when, and the plan they reviewed. Then show the **Refresh State** step after Apply: a refresh-only apply that updates state and never changes infrastructure, so the next drift scan is clean.
+  > *"Plan, approval, and apply run in one stage, and the Apply step applies the saved plan file the approver reviewed. Nothing is re-planned after approval, so what's applied is exactly what was approved."*
 - Return to **`tofu_aws_app`** → click the **Drifted** indicator:
-  > *"Someone changed the `ReleaseLabel` tag on our serverless resources to `console-hotfix-drift` in AWS. Harness's drift detection caught it and displays a field-by-field expected-vs-actual diff."*
+  > *"Someone changed the `ReleaseLabel` tag on our ingestor Lambda to `console-hotfix-drift` in the AWS console. Harness's drift detection caught it and displays a field-by-field expected-vs-actual diff."*
 
 ---
 
-## Act 4: Live 30-Second Serverless OpenTofu Run & CD Handoff (3 Min)
+## Act 4: Live Serverless OpenTofu Run & CD Handoff (3 Min)
 
 1. In **`tofu_aws_app` → Connectors & Variables**, update `release_label` from `2026.12.1` to `2026.12.2` and run **`OpenTofu - Fast Change - Dev Auto-Apply`** (`tofu_live_apply`).
-2. Because the stack is 100% serverless (Lambda + DynamoDB + S3 + KMS), watch `Init` → `Plan` (resolving Private Vault + AWS Secrets Manager secrets) → `Sentinel-to-OPA Governance Gate` → `Apply` complete in **~30–45 seconds**!
+2. Because the stack is 100% serverless (Lambda + DynamoDB + S3 + KMS), watch `Init` → `Plan` (secrets resolved, policy set evaluated automatically) → `Apply` → `Refresh State` finish in **about 2.5 minutes** on the k8s runner (about 1.5–2 minutes on Harness Cloud runners; each step takes about 15–20 seconds, plus runner pod startup). Fill the time with the CD handoff below.
+   - In the Plan output, point out that the Lambda's `ReleaseLabel` goes `console-hotfix-drift -> 2026.12.2`: *"The next governed apply also fixes the console hotfix. Code is the source of truth again."*
 3. Point to the workspace outputs (`ingestor_lambda_arn` / `lambda_function_arn`):
    > *"Because IaCM runs inside native Harness Pipelines, Stage 1 can run OpenTofu to provision or update your AWS Lambda / Batch infrastructure and pass the function ARN directly into Stage 2's application deployment—retiring brittle cross-tool webhook scripts."*
+4. **After the demo, reset for the next session** (about 4 minutes):
+   1. Set `release_label` back to `2026.12.1` and run `tofu_live_apply` again, so the Lambda's tag really is `2026.12.1`. If you skip this, the next session's drift reads `2026.12.2 -> console-hotfix-drift`.
+   2. Run `./scripts/seed-history.sh --from-step 5 --auto-approve` to re-inject the drift and run the scan.
 
 ---
 
@@ -135,8 +160,12 @@ Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provi
 
 | Question | Answer |
 |---|---|
-| **"Do we have to change `hashicorp/aws` to `opentofu/aws` across hundreds of repos?"** | **No.** OpenTofu maps `hashicorp/*` and partner namespaces directly to `registry.opentofu.org`. Zero HCL edits required. |
-| **"What if Vault is on a private subnet with an internal corporate CA?"** | `vault_private_k8s` sets `executeOnDelegate: true`, so only your in-VPC Delegate connects to Vault (and honors `CUSTOM_CA_BUNDLE_PATH` when set). Vault is never exposed publicly. |
+| **"Do we have to change `hashicorp/aws` to `opentofu/aws` across hundreds of repos?"** | **No.** OpenTofu keeps the `hashicorp/*` provider addresses. Zero HCL edits required. |
+| **"How do we control which OpenTofu and provider versions runners can use?"** | Pin the OpenTofu version with a Workspace **On Save** policy, and serve providers from a mirror baked into a hardened IaCM plugin image (no direct installs), rolled out centrally. Plan-time OPA isn't the control here: it runs after `init` has already downloaded providers. |
+| **"Can a team skip the policies with their own pipeline?"** | **No.** The policy sets are attached to the Terraform Plan and Workspace entities, not to a pipeline step, so every plan and every workspace save in scope is evaluated. |
+| **"Is what gets applied the same as what was approved?"** | **Yes**, when plan, approval, and apply are in the same IaCM stage (as in `tofu_provision`): Apply uses the saved plan file. Don't split apply into a later stage—it would re-plan. |
+| **"Doesn't the Refresh State step hide drift?"** | **No.** It runs seconds after your own approved apply and only records attributes that apply itself just set (e.g. an S3 bucket's versioning, set by a separate resource). It never changes infrastructure. Out-of-band changes made later are caught by the scheduled `tofu_drift` scan, as the seeded Lambda tag drift shows. |
+| **"What if Vault is on a private subnet with an internal corporate CA?"** | `vault_private_k8s` sets `executeOnDelegate: true`, so only your in-VPC Delegate connects to Vault. Vault is never exposed publicly. For an internal CA, add it to the Delegate's trust store (custom Delegate image or mounted certs). `CUSTOM_CA_BUNDLE_PATH` in this repo only sets CA env vars for the pipeline runner, not the Delegate. |
 | **"Do we need one pipeline per workspace?"** | **No.** All four pipelines set `workspace: <+input>`, so one governed pipeline set serves hundreds of workspaces. |
 | **"How fast can we migrate state files off TFC?"** | Each workspace is a `terraform state pull` followed by `POST /gateway/iacm/api/.../terraform-backend` (`scripts/migrate-tfc-state.sh`). A shell loop migrates dozens of workspaces in minutes. |
 
@@ -145,3 +174,10 @@ Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provi
 ## Fallback Path (If AWS or Local Delegate Is Offline)
 
 Acts 0, 1, 2, and 3 work **entirely from pre-seeded execution history, State versions, and Variable Sets** in the Harness UI. If AWS is unreachable during Act 4, walk through the most recent completed `tofu_live_apply` run in history.
+
+## If a Live Run Fails Mid-Demo
+
+- **Init fails with `unable to download Tofu installer ... x509: certificate signed by unknown authority`:** a TLS-inspecting proxy is on. Turn it off and re-run.
+- **`Request Timeout` (408) or `Failed to evaluate plan` during Plan:** a transient platform error. Re-run the pipeline.
+- **The re-run fails at Init or Plan with a lock error:** the failed run left the workspace locked. Open the workspace, choose **⋯ → Unlock** (next to **Check for Drift**), then re-run. The IaCM API has no unlock call, so this is UI-only. Say so plainly if it happens: "That's the state lock doing its job. A failed run never leaves two writers on one state."
+- `seed-history.sh` checks both workspaces for a lock before it starts, and checks that each expected failure (the OPA deny and the drift scan) failed for the *right* reason, so a lock or timeout can't pass for a seeded failure.

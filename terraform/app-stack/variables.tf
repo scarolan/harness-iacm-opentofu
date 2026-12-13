@@ -35,7 +35,7 @@ variable "owner" {
 }
 
 variable "dynamodb_billing_mode" {
-  description = "PAY_PER_REQUEST ($0 idle) — switch to PROVISIONED to trigger a +$330/mo Infracost spike & OPA block"
+  description = "PAY_PER_REQUEST ($0 idle) — PROVISIONED (about +$306/mo) is blocked by the OPA cost policy"
   type        = string
   default     = "PAY_PER_REQUEST"
 }
