@@ -21,9 +21,10 @@ They are focused on six practical engineering questions:
 ## Before You Start (2-Minute Prep)
 
 1. Check what `setup.sh` set up. It prints `runtime: k8s` or `runtime: cloud` at the end, and step 3 prints whether `vault_observability_key` points at `vault_private_k8s` or AWS Secrets Manager:
-   - **Cluster up (Private Vault):** Confirm your delegate and Vault pods are `Running`:
+   - **Cluster up (Private Vault):** Confirm the Vault pod is `Running` in the runner namespace, and that your delegate is `Running` (it may live in its own namespace, e.g. `harness-delegate-ng`):
      ```bash
      kubectl -n harness-ci get pods,svc
+     kubectl get pods -A | grep -i delegate
      ```
      *(Notice `service/vault-private` is `ClusterIP` with `EXTERNAL-IP: <none>`—you will show this live in Act 2.)* Private Vault needs `runtime: k8s`: runs execute on a runner inside the cluster, where the Vault secret resolves. A Harness Cloud runner can't resolve a Delegate-only secret (it gets an unresolved placeholder), so with `runtime: cloud` `setup.sh` backs the secret with AWS Secrets Manager instead.
    - **Turn off any TLS-inspecting proxy (corporate SSL inspection) before the demo.** A laptop k8s runner downloads OpenTofu at Init, and behind the proxy that fails with `x509: certificate signed by unknown authority`. `setup.sh` warns when it detects this (see `docs/SETUP.md`).
@@ -35,9 +36,11 @@ They are focused on six practical engineering questions:
    - Pre-seeded **failed** run exists (`PROVISIONED` 500 RCU / 500 WCU + DynamoDB SSE disabled + `CostCenter=UNTAGGED`, denied by the native policy set `tofu_plan_governance`)
    - **State** tab shows multiple versions (from `migrate-tfc-state.sh --demo`)
    - **Drift** badge is active on `aws_lambda_function.ingestor`
+   - Workspace status shows **Apply needed**. That's expected: it's the seeded drift (code and live infrastructure differ). If it shows **Active**, the drift is gone; re-seed it with `./scripts/seed-history.sh --from-step 5`. Don't run `tofu_provision` on this workspace during prep, or it applies the drift away.
    - `release_label` is `2026.12.1` (Act 4 changes it; set it back after each demo)
 5. Confirm in **`tofu_encrypted_state`** (`OpenTofu - Serverless Dispatcher (S3 + KMS State)`):
    - Provision succeeded (`aws_lambda_function.dispatcher` deployed with BYO S3 + AWS KMS client-side `encryption {}`).
+   - Workspace status shows **Active** (no seeded drift here).
 6. **Approve one run in the UI.** Approvals made through the API (`seed-history.sh --auto-approve`) record no approver, so those runs show a blank "approved by". Run **`tofu_provision`** on **`tofu_encrypted_state`** and click **Approve** yourself; Act 3 shows that run. The plan shows no changes, and the approval still waits for you. Use `tofu_encrypted_state`, not `tofu_aws_app`: applying `tofu_aws_app` would revert the seeded drift.
 
 ---
@@ -94,8 +97,11 @@ Point to `data "aws_ssm_parameter" "foundation"` and `data "terraform_remote_sta
 ```bash
 kubectl -n harness-ci get pods,svc
 ```
-Point to your Kubernetes delegate and `service/vault-private` (`TYPE: ClusterIP`, `EXTERNAL-IP: <none>`):
-> *"In TFC you ran TFC Agents for private network access. In Harness, that's the **Harness Delegate** running in your VPC. Notice `vault-private` right beside it: it's `ClusterIP` only—zero public IP, unreachable from the internet or Harness SaaS. Only the Delegate inside the cluster can reach it. The pipeline runs themselves execute on a Kubernetes runner in this cluster, so the Vault secret never leaves your network, and you control the image, CA certs, CPU/memory, and IAM role. Workloads that only need public endpoints can run on Harness Cloud runners instead."*
+Point to `service/vault-private` (`TYPE: ClusterIP`, `EXTERNAL-IP: <none>`). `harness-ci` is the runner namespace: it holds Vault and the per-run build pods. The delegate may run in its own namespace; show it with `kubectl get pods -A | grep -i delegate` if asked:
+> *"In TFC you ran TFC Agents for private network access. In Harness, that's the **Harness Delegate** running in your VPC. Notice `vault-private` in the same cluster: it's `ClusterIP` only—zero public IP, unreachable from the internet or Harness SaaS. Only the Delegate inside the cluster can reach it. The pipeline runs themselves execute on a Kubernetes runner in this cluster, so the Vault secret never leaves your network, and you control the image, CA certs, CPU/memory, and IAM role. Workloads that only need public endpoints can run on Harness Cloud runners instead."*
+
+*(Optional, k8s runtime)* During any pipeline run, run `kubectl -n harness-ci get pods -w` (or open k9s on that namespace) next to the execution view. A `harnessci-<stage>-<id>` pod appears with one container per step (git clone, `tofu init`, `tofu plan`/`apply`) and is deleted when the stage ends:
+> *"Every run gets a fresh, single-use pod inside your cluster, and it's gone when the stage finishes. There are no long-lived runners sitting around holding credentials, and this is the same pod that can reach the private Vault."*
 
 ### 2. Replacing TFC Variable Sets with Private Vault + AWS Secrets Manager
 Open **IaCM Settings → Variable Sets → `Platform Shared Secrets & Tags` (`platform_shared_secrets`)**:
