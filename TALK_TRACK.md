@@ -36,7 +36,7 @@ They are focused on six practical engineering questions:
    - Pre-seeded **failed** run exists (`PROVISIONED` 500 RCU / 500 WCU + DynamoDB SSE disabled + `CostCenter=UNTAGGED`, denied by the native policy set `tofu_plan_governance`)
    - **State** tab shows multiple versions (from `migrate-tfc-state.sh --demo`)
    - **Resources** tab marks `aws_lambda_function.ingestor` as drifted (`ReleaseLabel` tag is `console-hotfix-drift` in AWS)
-   - Workspace status shows **Apply needed**. That's expected: it's the seeded drift (code and live infrastructure differ). If it shows **Active**, the drift is gone; re-seed it with `./scripts/seed-history.sh --from-step 5`. Don't run `tofu_provision` on this workspace during prep, or it applies the drift away.
+   - Workspace status shows **Drifted** right after the seeding drift scan (it can read **Apply needed** instead if another plan has run since). Either is expected: it's the seeded drift (code and live infrastructure differ). If it shows **Active**, the drift is gone; re-seed it with `./scripts/seed-history.sh --from-step 5`. Don't run `tofu_provision` on this workspace during prep, or it applies the drift away.
    - `release_label` is `2026.12.1` (Act 4 changes it; set it back after each demo)
 5. Confirm in **`tofu_encrypted_state`** (`OpenTofu - Serverless Dispatcher (S3 + KMS State)`):
    - Provision succeeded (`aws_lambda_function.dispatcher` deployed with BYO S3 + AWS KMS client-side `encryption {}`).
@@ -147,7 +147,7 @@ Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provi
 ### 4. Approve Exactly What Gets Applied & Out-of-Band Drift
 - Open **`tofu_encrypted_state`** → the **Succeeded** `tofu_provision` run you approved in the UI (prep step 6) → open the **Approve OpenTofu Plan** step: who approved, when, and the plan they reviewed. Then show the **Refresh State** step after Apply: a refresh-only apply that updates state and never changes infrastructure, so the next drift scan is clean.
   > *"Plan, approval, and apply run in one stage, and the Apply step applies the saved plan file the approver reviewed. Nothing is re-planned after approval, so what's applied is exactly what was approved."*
-- Return to **`tofu_aws_app`**. The workspace status says **Apply needed**: that's the workspace-level signal that code and live infrastructure differ. Open the **Resources** tab and click **`aws_lambda_function.ingestor`**, the one resource marked as drifted (the other 16 are unchanged), to show its drifted `tags` / `tags_all` (highlighted in orange):
+- Return to **`tofu_aws_app`**. The workspace status says **Drifted**: the workspace-level signal that code and live infrastructure differ. Open the **Resources** tab and click **`aws_lambda_function.ingestor`**, the one resource marked as drifted (the other 16 are unchanged), to show its drifted `tags` / `tags_all` (highlighted in orange):
   > *"Someone changed the `ReleaseLabel` tag on our ingestor Lambda to `console-hotfix-drift` in the AWS console. Harness's drift detection caught it and displays a field-by-field expected-vs-actual diff."*
 
 ---
