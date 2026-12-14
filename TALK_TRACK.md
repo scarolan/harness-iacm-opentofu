@@ -35,7 +35,7 @@ They are focused on six practical engineering questions:
    - Latest provision succeeded (KMS + encrypted S3 + DynamoDB `PAY_PER_REQUEST` + Lambda ingestor, ~$1/mo baseline)
    - Pre-seeded **failed** run exists (`PROVISIONED` 500 RCU / 500 WCU + DynamoDB SSE disabled + `CostCenter=UNTAGGED`, denied by the native policy set `tofu_plan_governance`)
    - **State** tab shows multiple versions (from `migrate-tfc-state.sh --demo`)
-   - **Drift** badge is active on `aws_lambda_function.ingestor`
+   - **Resources** tab marks `aws_lambda_function.ingestor` as drifted (`ReleaseLabel` tag is `console-hotfix-drift` in AWS)
    - Workspace status shows **Apply needed**. That's expected: it's the seeded drift (code and live infrastructure differ). If it shows **Active**, the drift is gone; re-seed it with `./scripts/seed-history.sh --from-step 5`. Don't run `tofu_provision` on this workspace during prep, or it applies the drift away.
    - `release_label` is `2026.12.1` (Act 4 changes it; set it back after each demo)
 5. Confirm in **`tofu_encrypted_state`** (`OpenTofu - Serverless Dispatcher (S3 + KMS State)`):
@@ -63,9 +63,10 @@ Walk the top breadcrumb (`Account` → `Organization` → `Project: IaCM OpenTof
 
 ### 1. Zero-Rewrite OpenTofu Compatibility
 Click into **`OpenTofu - Serverless Core Stack (Harness State)` (`tofu_aws_app`)** → **Configuration**.
-- Point to **Provisioner: `OpenTofu 1.13.11`** — pinned on the workspace, and enforced by the Workspace On Save policy (Act 3).
-- Show `terraform/app-stack/versions.tf`:
-  > *"Look at `required_providers`: it still says `source = \"hashicorp/aws\"`, pinned to an exact version. Your `.tf` files stay `.tf`, and your provider blocks don't change. Existing Terraform 1.5+ state files migrate straight in without recreating a single resource. Where those provider binaries come from is a platform decision you make once—for example, a runner image with an approved provider mirror—not something each repo decides."*
+- Point to **Provisioner: `OpenTofu 1.13.11`**. This is the engine and exact version Harness runs for this workspace. The platform team sets it on the workspace; the repo doesn't choose it.
+- Show `terraform/app-stack/versions.tf`. The point: **the code is plain, Terraform-compatible HCL, but when *we* run it, it's evaluated by the OpenTofu version pinned on the workspace, whatever this file says.**
+  > *"This is ordinary Terraform-compatible code. `required_providers` still says `source = \"hashicorp/aws\"`, pinned to an exact version, and your `.tf` files stay `.tf`. Now look at `required_version = \">= 1.8.0\"`. That's only a constraint: the oldest version this code says it can run on. It doesn't pick the engine. When Harness runs this workspace, it always uses the version pinned on the workspace, OpenTofu 1.13.11, no matter what else this line would allow. If a repo's constraint ever excluded that version, the run would stop with an 'Unsupported OpenTofu Core version' error; it would never quietly switch versions. So the code stays portable, and the platform team decides what actually evaluates it. Existing Terraform 1.5+ state migrates straight in without recreating a single resource. Where provider binaries come from is the same kind of decision, made once on the platform, for example a runner image with an approved provider mirror, not repo by repo."*
+- *Accuracy note:* the Workspace On Save policy (Act 3, `workspace-opentofu-only.rego`) enforces **OpenTofu as the engine** on every `tofu_` workspace. It doesn't check the version number, so don't say the policy pins 1.13.11.
 
 ### 2. Pulling State from TFC & Zero-Diff Import
 Click the **State** tab on `tofu_aws_app`.
@@ -146,7 +147,7 @@ Open **`tofu_aws_app` → Executions** and click into the **Failed** `tofu_provi
 ### 4. Approve Exactly What Gets Applied & Out-of-Band Drift
 - Open **`tofu_encrypted_state`** → the **Succeeded** `tofu_provision` run you approved in the UI (prep step 6) → open the **Approve OpenTofu Plan** step: who approved, when, and the plan they reviewed. Then show the **Refresh State** step after Apply: a refresh-only apply that updates state and never changes infrastructure, so the next drift scan is clean.
   > *"Plan, approval, and apply run in one stage, and the Apply step applies the saved plan file the approver reviewed. Nothing is re-planned after approval, so what's applied is exactly what was approved."*
-- Return to **`tofu_aws_app`** → click the **Drifted** indicator:
+- Return to **`tofu_aws_app`**. The workspace status says **Apply needed**: that's the workspace-level signal that code and live infrastructure differ. Open the **Resources** tab and click **`aws_lambda_function.ingestor`**, the one resource marked as drifted (the other 16 are unchanged), to show its drifted `tags` / `tags_all` (highlighted in orange):
   > *"Someone changed the `ReleaseLabel` tag on our ingestor Lambda to `console-hotfix-drift` in the AWS console. Harness's drift detection caught it and displays a field-by-field expected-vs-actual diff."*
 
 ---

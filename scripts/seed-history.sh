@@ -4,7 +4,7 @@
 #   2. Provisions `tofu_encrypted_state` (S3 + OpenTofu client-side KMS AES-GCM state encryption)
 #   3. Seeds a blocked Sentinel-to-OPA violation (DynamoDB PROVISIONED 500/500 + unencrypted) & restores
 #   4. Imports a simulated Terraform 1.5.7 TFC state snapshot (`migrate-tfc-state.sh --demo`)
-#   5. Injects out-of-band AWS Lambda tag drift and runs `tofu_drift` so the Drift badge is live
+#   5. Injects out-of-band AWS Lambda tag drift and runs `tofu_drift` so the Lambda shows as drifted in the Resources tab
 #
 # Pass `--auto-approve` to approve the in-stage IaCM plan approval (`IACMApproval`) via the
 # IaCM approvals API. Without it, click Approve on the run in the Harness UI.
