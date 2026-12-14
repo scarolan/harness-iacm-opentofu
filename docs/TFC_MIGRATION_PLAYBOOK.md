@@ -40,7 +40,7 @@ Engineering reference guide for platform and SRE teams migrating from **HCP Terr
 4. **Validate:** Trigger an OpenTofu **Plan** in Harness IaCM and verify **`0 to add, 0 to change, 0 to destroy`**.
 
 ### Option B: Migrate to Customer AWS S3 + KMS Client-Side Encryption (OpenTofu 1.8+)
-OpenTofu supports **variables inside `backend` blocks** and **client-side AES-GCM KMS state & plan encryption**, neither of which Terraform offers, plus **native S3 lockfiles (`use_lockfile = true`)** (also in Terraform 1.10+) so no DynamoDB lock table is needed:
+OpenTofu supports **variables inside `backend` blocks** and **client-side AES-GCM KMS state & plan encryption**, neither of which the Terraform CLI offers (HCP Terraform's closest equivalent, HYOK, is Premium-only), plus **native S3 lockfiles (`use_lockfile = true`)** (also in Terraform 1.10+) so no DynamoDB lock table is needed:
 
 ```hcl
 terraform {
